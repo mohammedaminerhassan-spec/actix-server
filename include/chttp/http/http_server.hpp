@@ -105,15 +105,16 @@ private:
     // Ultra-compact Connection struct (allocated buffers only on demand!)
     struct Connection {
         TcpSocket              sock;
-        TimerWheel::TimerNode* idle_timer = nullptr;
-        Worker*                worker     = nullptr;
-        std::string*           pending_tx = nullptr; // Allocated ONLY on backpressure!
-        std::string*           partial_rx = nullptr; // Allocated ONLY on split frame/req!
-        TlsSession*            tls        = nullptr; // Allocated ONLY when TLS is enabled!
-        h2::Session*           h2         = nullptr; // Allocated ONLY when ALPN == "h2"!
-        std::uint32_t          tx_offset  = 0;
-        ConnState              state      = ConnState::Http;
-        bool                   keep_alive = true;
+        TimerWheel::TimerNode* idle_timer     = nullptr;
+        Worker*                worker         = nullptr;
+        std::string*           pending_tx     = nullptr; // Allocated ONLY on backpressure!
+        std::string*           partial_rx     = nullptr; // Allocated ONLY on split frame/req!
+        TlsSession*            tls            = nullptr; // Allocated ONLY when TLS is enabled!
+        h2::Session*           h2             = nullptr; // Allocated ONLY when ALPN == "h2"!
+        std::uint64_t          last_active_ms = 0;
+        std::uint32_t          tx_offset      = 0;
+        ConnState              state          = ConnState::Http;
+        bool                   keep_alive     = true;
 
         Connection() noexcept = default;
         ~Connection() noexcept {
@@ -135,6 +136,7 @@ private:
         Arena                  arena;
         ws::BroadcastHub       ws_hub;
         std::thread            thread;
+        std::uint64_t          now_ms = 0; // Cached once per event loop poll
 
         // Plain non-atomic hot-path counters (zero cache-line bouncing!)
         std::uint64_t total_requests  = 0;

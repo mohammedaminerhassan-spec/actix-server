@@ -21,15 +21,13 @@ class DateCache {
 public:
     static constexpr std::size_t kHeaderLen = 37; // "Date: DDD, DD MMM YYYY HH:MM:SS GMT\r\n"
 
-    [[nodiscard]] CHTTP_FORCE_INLINE static std::string_view header_line() noexcept {
-        thread_local std::int64_t cached_sec = -1;
-        thread_local char         cached_buf[kHeaderLen + 1]{};
-
+    // Refresh thread-local cached Date header (call occasionally, e.g. once per EventLoop poll)
+    CHTTP_FORCE_INLINE static void refresh() noexcept {
         const auto now_sec = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-
-        if (CHTTP_UNLIKELY(now_sec != cached_sec)) {
-            cached_sec = now_sec;
+        auto& st = state();
+        if (CHTTP_UNLIKELY(now_sec != st.cached_sec)) {
+            st.cached_sec = now_sec;
             std::time_t t = static_cast<std::time_t>(now_sec);
             std::tm gmt{};
 #if defined(CHTTP_PLATFORM_WINDOWS)
@@ -37,9 +35,28 @@ public:
 #else
             gmtime_r(&t, &gmt);
 #endif
-            std::strftime(cached_buf, sizeof(cached_buf), "Date: %a, %d %b %Y %H:%M:%S GMT\r\n", &gmt);
+            std::strftime(st.buf, sizeof(st.buf), "Date: %a, %d %b %Y %H:%M:%S GMT\r\n", &gmt);
         }
-        return {cached_buf, kHeaderLen};
+    }
+
+    // Hot-path zero-syscall getter (initializes once if never refreshed)
+    [[nodiscard]] CHTTP_FORCE_INLINE static std::string_view header_line() noexcept {
+        auto& st = state();
+        if (CHTTP_UNLIKELY(st.cached_sec < 0)) {
+            refresh();
+        }
+        return {st.buf, kHeaderLen};
+    }
+
+private:
+    struct State {
+        std::int64_t cached_sec = -1;
+        char         buf[kHeaderLen + 1]{};
+    };
+
+    CHTTP_FORCE_INLINE static State& state() noexcept {
+        thread_local State s;
+        return s;
     }
 };
 

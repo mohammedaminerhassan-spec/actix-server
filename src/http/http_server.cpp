@@ -99,7 +99,9 @@ bool HttpServer::run() noexcept {
 #endif
             w->loop.add(lfd, kEvRead, &HttpServer::on_accept_ev, w);
             while (running_.load(std::memory_order_acquire)) {
-                w->loop.poll_once(5);
+                DateCache::refresh();
+                w->now_ms = steady_now_ms();
+                w->loop.poll_once(50);
             }
             w->loop.remove(lfd);
             w->listen_sock.close();
@@ -111,7 +113,9 @@ bool HttpServer::run() noexcept {
     if (cfg_.pin_threads) pin_current_thread_to_core(main_w->id);
     main_w->loop.add(listen_sock_.native_handle(), kEvRead, &HttpServer::on_accept_ev, main_w);
     while (running_.load(std::memory_order_acquire)) {
-        main_w->loop.poll_once(5);
+        DateCache::refresh();
+        main_w->now_ms = steady_now_ms();
+        main_w->loop.poll_once(50);
     }
     main_w->loop.remove(listen_sock_.native_handle());
 
@@ -139,7 +143,9 @@ bool HttpServer::start_async() noexcept {
 #endif
             w->loop.add(lfd, kEvRead, &HttpServer::on_accept_ev, w);
             while (running_.load(std::memory_order_acquire)) {
-                w->loop.poll_once(5);
+                DateCache::refresh();
+                w->now_ms = steady_now_ms();
+                w->loop.poll_once(50);
             }
             w->loop.remove(lfd);
             w->listen_sock.close();
@@ -225,8 +231,9 @@ void HttpServer::handle_accept(Worker* w) noexcept {
         }
 
         if (cfg_.idle_timeout_ms > 0) {
+            conn->last_active_ms = w->now_ms ? w->now_ms : steady_now_ms();
             conn->idle_timer = w->loop.timers().schedule(
-                cfg_.idle_timeout_ms, &HttpServer::on_idle_timeout, conn, steady_now_ms());
+                cfg_.idle_timeout_ms, &HttpServer::on_idle_timeout, conn, conn->last_active_ms);
         }
     }
 }
@@ -354,10 +361,12 @@ void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexce
             if (r == IoResult::Ok) {
                 w->total_bytes_in += nread;
 
-                if (cfg_.idle_timeout_ms > 0) {
+                // Coalesce idle-timer updates to at most once per second (ZERO hot-path overhead!)
+                if (cfg_.idle_timeout_ms > 0 && w->now_ms - conn->last_active_ms >= 1000) {
+                    conn->last_active_ms = w->now_ms;
                     if (conn->idle_timer) w->loop.timers().cancel(conn->idle_timer);
                     conn->idle_timer = w->loop.timers().schedule(
-                        cfg_.idle_timeout_ms, &HttpServer::on_idle_timeout, conn, steady_now_ms());
+                        cfg_.idle_timeout_ms, &HttpServer::on_idle_timeout, conn, w->now_ms);
                 }
 
                 if (CHTTP_UNLIKELY(conn->tls != nullptr)) {
@@ -449,6 +458,8 @@ void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexce
                     else if (conn->state == ConnState::WebSocket) process_ws(conn, w->recv_buf.data(), nread);
                 }
                 if (conn->state == ConnState::Closing) break;
+                // If kernel returned less than buffer size, we already drained it — skip redundant recv()!
+                if (nread < w->recv_buf.size()) break;
             } else if (r == IoResult::WouldBlock) {
                 break;
             } else {
