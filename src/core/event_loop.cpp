@@ -37,9 +37,9 @@ bool EventLoop::add(chttp_socket_t fd, std::uint32_t events, EventCallback cb, v
     epoll_event ev{};
     // Store fd (never a dangling heap/vector pointer!)
     ev.data.u64 = static_cast<std::uint64_t>(fd);
-    ev.events = ((events & kEvRead) ? EPOLLIN : 0) |
-                ((events & kEvWrite) ? EPOLLOUT : 0) |
-                EPOLLERR | EPOLLHUP | EPOLLET;
+    ev.events = ((events & kEvRead) ? static_cast<std::uint32_t>(EPOLLIN) : 0u) |
+                ((events & kEvWrite) ? static_cast<std::uint32_t>(EPOLLOUT) : 0u) |
+                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET);
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) != 0) {
         return false;
     }
@@ -68,9 +68,9 @@ bool EventLoop::modify(chttp_socket_t fd, std::uint32_t events) noexcept {
     e.events = events;
     epoll_event ev{};
     ev.data.u64 = static_cast<std::uint64_t>(fd);
-    ev.events = ((events & kEvRead) ? EPOLLIN : 0) |
-                ((events & kEvWrite) ? EPOLLOUT : 0) |
-                EPOLLERR | EPOLLHUP | EPOLLET;
+    ev.events = ((events & kEvRead) ? static_cast<std::uint32_t>(EPOLLIN) : 0u) |
+                ((events & kEvWrite) ? static_cast<std::uint32_t>(EPOLLOUT) : 0u) |
+                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET);
     return ::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &ev) == 0;
 #else
     for (auto& e : entries_) {

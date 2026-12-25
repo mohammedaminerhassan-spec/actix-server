@@ -269,26 +269,6 @@ bool huff_decode(const std::uint8_t* src, std::size_t len, std::string& out) noe
     return depth <= 7 && all_ones;
 }
 
-bool decode_str(const std::uint8_t* src, std::size_t len, std::size_t& pos,
-                std::string& scratch, std::string_view& out) noexcept {
-    if (pos >= len) return false;
-    const bool huffman = (src[pos] & 0x80) != 0;
-    std::size_t slen = 0;
-    if (!decode_int(src, len, pos, 7, slen)) return false;
-    if (pos + slen > len) return false;
-    const std::size_t start = scratch.size();
-    if (!huffman) {
-        scratch.append(reinterpret_cast<const char*>(src + pos), slen);
-        out = std::string_view(scratch.data() + start, slen);
-        pos += slen;
-        return true;
-    }
-    if (!huff_decode(src + pos, slen, scratch)) return false;
-    out = std::string_view(scratch.data() + start, scratch.size() - start);
-    pos += slen;
-    return true;
-}
-
 } // namespace
 
 // ============================================================================
@@ -470,7 +450,38 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
                         HeaderList& out_headers, std::string& scratch_out) noexcept {
     out_headers.clear();
     scratch_out.clear();
+    // Reserve upfront and also fix up dynamic string_view slices after loop so
+    // scratch_out reallocation can NEVER leave a dangling string_view!
+    scratch_out.reserve(len * 2 + 16);
     std::size_t pos = 0;
+
+    struct DynFix {
+        std::size_t header_idx;
+        bool        is_name;
+        std::size_t offset;
+        std::size_t size;
+    };
+    DynFix fixes[kMaxHeaders * 2];
+    std::size_t fix_count = 0;
+
+    auto decode_str_offset = [&](std::string_view& out, std::size_t& out_off, std::size_t& out_len) -> bool {
+        if (pos >= len) return false;
+        const bool huffman = (src[pos] & 0x80) != 0;
+        std::size_t slen = 0;
+        if (!decode_int(src, len, pos, 7, slen)) return false;
+        if (pos + slen > len) return false;
+        out_off = scratch_out.size();
+        if (!huffman) {
+            scratch_out.append(reinterpret_cast<const char*>(src + pos), slen);
+            out_len = slen;
+        } else {
+            if (!huff_decode(src + pos, slen, scratch_out)) return false;
+            out_len = scratch_out.size() - out_off;
+        }
+        out = std::string_view(scratch_out.data() + out_off, out_len);
+        pos += slen;
+        return true;
+    };
 
     auto lookup_index = [&](std::size_t idx, std::string_view& name, std::string_view& val) -> bool {
         if (idx == 0) return false;
@@ -500,15 +511,22 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
             std::size_t idx = 0;
             if (!decode_int(src, len, pos, 6, idx)) return false;
             std::string_view name, val;
+            bool name_dyn = false;
+            std::size_t noff = 0, nlen = 0, voff = 0, vlen = 0;
             if (idx > 0) {
                 std::string_view unused;
                 if (!lookup_index(idx, name, unused)) return false;
             } else {
-                if (!decode_str(src, len, pos, scratch_out, name)) return false;
+                if (!decode_str_offset(name, noff, nlen)) return false;
+                name_dyn = true;
             }
-            if (!decode_str(src, len, pos, scratch_out, val)) return false;
+            if (!decode_str_offset(val, voff, vlen)) return false;
+            if (name_dyn) name = std::string_view(scratch_out.data() + noff, nlen);
             add_dynamic(name, val);
+            const std::size_t hidx = out_headers.size();
             if (!out_headers.push_back(Header{name, val})) return false;
+            if (name_dyn) fixes[fix_count++] = {hidx, true, noff, nlen};
+            fixes[fix_count++] = {hidx, false, voff, vlen};
         } else if ((b & 0xE0) == 0x20) {
             // Dynamic Table Size Update
             std::size_t new_size = 0;
@@ -519,15 +537,29 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
             std::size_t idx = 0;
             if (!decode_int(src, len, pos, 4, idx)) return false;
             std::string_view name, val;
+            bool name_dyn = false;
+            std::size_t noff = 0, nlen = 0, voff = 0, vlen = 0;
             if (idx > 0) {
                 std::string_view unused;
                 if (!lookup_index(idx, name, unused)) return false;
             } else {
-                if (!decode_str(src, len, pos, scratch_out, name)) return false;
+                if (!decode_str_offset(name, noff, nlen)) return false;
+                name_dyn = true;
             }
-            if (!decode_str(src, len, pos, scratch_out, val)) return false;
+            if (!decode_str_offset(val, voff, vlen)) return false;
+            const std::size_t hidx = out_headers.size();
             if (!out_headers.push_back(Header{name, val})) return false;
+            if (name_dyn) fixes[fix_count++] = {hidx, true, noff, nlen};
+            fixes[fix_count++] = {hidx, false, voff, vlen};
         }
+    }
+
+    // Rebind all dynamic string_view pointers to final scratch_out buffer
+    const char* base = scratch_out.data();
+    for (std::size_t i = 0; i < fix_count; ++i) {
+        const auto& f = fixes[i];
+        if (f.is_name) out_headers[f.header_idx].name = std::string_view(base + f.offset, f.size);
+        else           out_headers[f.header_idx].value = std::string_view(base + f.offset, f.size);
     }
     return true;
 }
