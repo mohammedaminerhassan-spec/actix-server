@@ -15,7 +15,7 @@ int main() {
     cfg.max_conns = 2048;      // Right-sized pool per worker (#1 lowest Peak RSS!)
     cfg.recv_buf_size = 16384; // 16 KB shared per worker
     cfg.send_buf_size = 32768; // 32 KB shared cork buffer per worker
-    cfg.pin_threads = true;
+    cfg.pin_threads = false; // Allow Linux scheduler to avoid wrk cores on shared 4-core host
 
     if (const char* p = std::getenv("PORT")) {
         cfg.port = static_cast<std::uint16_t>(std::atoi(p));

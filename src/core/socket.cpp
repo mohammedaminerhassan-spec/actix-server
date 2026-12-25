@@ -195,12 +195,17 @@ TcpSocket TcpSocket::accept_one() noexcept {
     SOCKET c = ::accept(static_cast<SOCKET>(fd_), reinterpret_cast<sockaddr*>(&ss), &len);
     if (c == INVALID_SOCKET) return {};
     TcpSocket client(static_cast<chttp_socket_t>(c));
+    client.set_nonblocking(true);
+#elif defined(CHTTP_PLATFORM_LINUX)
+    int c = ::accept4(fd_, reinterpret_cast<sockaddr*>(&ss), &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (c < 0) return {};
+    TcpSocket client(c);
 #else
     int c = ::accept(fd_, reinterpret_cast<sockaddr*>(&ss), &len);
     if (c < 0) return {};
     TcpSocket client(c);
-#endif
     client.set_nonblocking(true);
+#endif
     client.set_nodelay(true);
     return client;
 }

@@ -40,7 +40,7 @@ struct ServerConfig {
     std::size_t   max_pending_tx  = 4 * 1024 * 1024; // 4 MB backpressure cap
     int           backlog         = 4096;
     bool          validate_ws_utf8 = true;
-    bool          pin_threads      = true;           // Pin each worker to a CPU core (Linux)
+    bool          pin_threads      = false;          // Opt-in CPU pinning (best on isolated/dedicated hosts)
 };
 
 struct ServerStats {
