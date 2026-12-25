@@ -1,0 +1,101 @@
+name: Benchmark Arena
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "wrk duration per endpoint (e.g. 10s, 15s)"
+        required: false
+        default: "10s"
+      conns:
+        description: "Concurrent connections for wrk"
+        required: false
+        default: "256"
+
+jobs:
+  arena:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies & wrk
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git curl pkg-config \
+            libssl-dev zlib1g-dev uuid-dev libjsoncpp-dev \
+            libc-ares-dev wrk
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Chttp-web
+        run: |
+          cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build benchmarks/arena/chttp/build --parallel
+
+      - name: Build Chttp-web tests & verify
+        run: |
+          cmake -S . -B build_ci -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_ci --parallel
+          ./build_ci/chttp_tests
+
+      - name: Build Actix-web (Rust)
+        run: |
+          cargo build --release --manifest-path benchmarks/arena/actix/Cargo.toml
+
+      - name: Build ntex (Rust)
+        run: |
+          cargo build --release --manifest-path benchmarks/arena/ntex/Cargo.toml
+
+      - name: Build Proa/Axum (Rust)
+        run: |
+          cargo build --release --manifest-path benchmarks/arena/proa/Cargo.toml
+
+      - name: Build Drogon + Trantor (C++)
+        continue-on-error: true
+        run: |
+          mkdir -p benchmarks/arena/deps
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/drogonframework/drogon.git benchmarks/arena/deps/drogon
+          cmake -S benchmarks/arena/deps/drogon -B benchmarks/arena/deps/drogon/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_ORM=OFF \
+            -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build benchmarks/arena/deps/drogon/build --parallel
+          sudo cmake --install benchmarks/arena/deps/drogon/build
+          cmake -S benchmarks/arena/drogon -B benchmarks/arena/drogon/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build benchmarks/arena/drogon/build --parallel
+
+      - name: Build Cinatra (C++20)
+        continue-on-error: true
+        run: |
+          mkdir -p benchmarks/arena/deps
+          git clone --depth 1 https://github.com/qicosmos/cinatra.git benchmarks/arena/deps/cinatra
+          cmake -S benchmarks/arena/cinatra -B benchmarks/arena/cinatra/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCINATRA_DIR="${PWD}/benchmarks/arena/deps/cinatra"
+          cmake --build benchmarks/arena/cinatra/build --parallel
+
+      - name: Run Benchmark Arena
+        env:
+          DURATION: ${{ github.event.inputs.duration || '10s' }}
+          CONNS: ${{ github.event.inputs.conns || '256' }}
+          WRK_THREADS: "2"
+        run: |
+          chmod +x benchmarks/arena/run_arena.sh
+          ./benchmarks/arena/run_arena.sh
+
+      - name: Upload raw benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-arena-results
+          path: benchmarks/arena/results/

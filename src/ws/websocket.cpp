@@ -1,0 +1,234 @@
+#include "chttp/ws/websocket.hpp"
+#include "simdjson.h"
+
+#include <cstring>
+
+namespace chttp::ws {
+
+bool validate_utf8(std::string_view text) noexcept {
+    if (text.empty()) return true;
+    return simdjson::validate_utf8(text.data(), text.size());
+}
+
+namespace {
+
+CHTTP_FORCE_INLINE std::uint32_t rotl32(std::uint32_t v, unsigned bits) noexcept {
+    return (v << bits) | (v >> (32u - bits));
+}
+
+// Minimal, fast RFC 3174 SHA-1 strictly for RFC 6455 Sec-WebSocket-Accept
+void sha1(const std::uint8_t* data, std::size_t len, std::uint8_t digest[20]) noexcept {
+    std::uint32_t h0 = 0x67452301u;
+    std::uint32_t h1 = 0xEFCDAB89u;
+    std::uint32_t h2 = 0x98BADCFEu;
+    std::uint32_t h3 = 0x10325476u;
+    std::uint32_t h4 = 0xC3D2E1F0u;
+
+    const std::size_t padded_len = ((len + 9 + 63) / 64) * 64;
+    std::uint8_t stack_buf[256];
+    std::string heap_buf;
+    std::uint8_t* buf = stack_buf;
+    if (padded_len > sizeof(stack_buf)) {
+        heap_buf.resize(padded_len, 0);
+        buf = reinterpret_cast<std::uint8_t*>(heap_buf.data());
+    } else {
+        std::memset(stack_buf, 0, padded_len);
+    }
+
+    if (len > 0) std::memcpy(buf, data, len);
+    buf[len] = 0x80;
+
+    const std::uint64_t bit_len = static_cast<std::uint64_t>(len) * 8ULL;
+    for (int i = 0; i < 8; ++i) {
+        buf[padded_len - 1 - i] = static_cast<std::uint8_t>((bit_len >> (i * 8)) & 0xFF);
+    }
+
+    for (std::size_t offset = 0; offset < padded_len; offset += 64) {
+        std::uint32_t w[80];
+        for (int i = 0; i < 16; ++i) {
+            const std::uint8_t* p = buf + offset + i * 4;
+            w[i] = (static_cast<std::uint32_t>(p[0]) << 24) |
+                   (static_cast<std::uint32_t>(p[1]) << 16) |
+                   (static_cast<std::uint32_t>(p[2]) << 8)  |
+                    static_cast<std::uint32_t>(p[3]);
+        }
+        for (int i = 16; i < 80; ++i) {
+            w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        }
+
+        std::uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; ++i) {
+            std::uint32_t f = 0, k = 0;
+            if (i < 20)      { f = (b & c) | ((~b) & d);           k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d;                      k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d);    k = 0x8F1BBCDCu; }
+            else             { f = b ^ c ^ d;                      k = 0xCA62C1D6u; }
+
+            const std::uint32_t temp = rotl32(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rotl32(b, 30); b = a; a = temp;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    }
+
+    auto put32 = [](std::uint8_t* p, std::uint32_t v) {
+        p[0] = static_cast<std::uint8_t>((v >> 24) & 0xFF);
+        p[1] = static_cast<std::uint8_t>((v >> 16) & 0xFF);
+        p[2] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
+        p[3] = static_cast<std::uint8_t>(v & 0xFF);
+    };
+    put32(digest,      h0);
+    put32(digest + 4,  h1);
+    put32(digest + 8,  h2);
+    put32(digest + 12, h3);
+    put32(digest + 16, h4);
+}
+
+std::string base64_encode(const std::uint8_t* src, std::size_t len) noexcept {
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (std::size_t i = 0; i < len; i += 3) {
+        const std::uint32_t a = src[i];
+        const std::uint32_t b = (i + 1 < len) ? src[i + 1] : 0;
+        const std::uint32_t c = (i + 2 < len) ? src[i + 2] : 0;
+        const std::uint32_t n = (a << 16) | (b << 8) | c;
+        out.push_back(kTable[(n >> 18) & 0x3F]);
+        out.push_back(kTable[(n >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTable[(n >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kTable[n & 0x3F] : '=');
+    }
+    return out;
+}
+
+} // namespace
+
+std::string compute_accept_key(std::string_view sec_websocket_key) noexcept {
+    std::string combined;
+    combined.reserve(sec_websocket_key.size() + kWsMagicGuid.size());
+    combined.append(sec_websocket_key);
+    combined.append(kWsMagicGuid);
+
+    std::uint8_t digest[20]{};
+    sha1(reinterpret_cast<const std::uint8_t*>(combined.data()), combined.size(), digest);
+    return base64_encode(digest, sizeof(digest));
+}
+
+std::size_t build_handshake_response(std::string_view sec_websocket_key, char* dst, std::size_t cap) noexcept {
+    const std::string accept = compute_accept_key(sec_websocket_key);
+    static constexpr std::string_view kPrefix =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: ";
+    static constexpr std::string_view kSuffix = "\r\n\r\n";
+
+    const std::size_t total = kPrefix.size() + accept.size() + kSuffix.size();
+    if (total > cap) return 0;
+
+    std::memcpy(dst, kPrefix.data(), kPrefix.size());
+    std::memcpy(dst + kPrefix.size(), accept.data(), accept.size());
+    std::memcpy(dst + kPrefix.size() + accept.size(), kSuffix.data(), kSuffix.size());
+    return total;
+}
+
+DecodeStatus decode_frame(std::uint8_t* buf, std::size_t len,
+                          Frame& out, std::size_t& consumed,
+                          bool unmask_inplace) noexcept {
+    consumed = 0;
+    if (len < 2) return DecodeStatus::Incomplete;
+
+    const std::uint8_t b0 = buf[0];
+    const std::uint8_t b1 = buf[1];
+
+    out.fin    = (b0 & 0x80) != 0;
+    out.opcode = static_cast<Opcode>(b0 & 0x0F);
+    out.masked = (b1 & 0x80) != 0;
+
+    std::uint64_t payload_len = b1 & 0x7F;
+    std::size_t pos = 2;
+
+    if (payload_len == 126) {
+        if (len < pos + 2) return DecodeStatus::Incomplete;
+        payload_len = (static_cast<std::uint64_t>(buf[pos]) << 8) |
+                       static_cast<std::uint64_t>(buf[pos + 1]);
+        pos += 2;
+    } else if (payload_len == 127) {
+        if (len < pos + 8) return DecodeStatus::Incomplete;
+        if (buf[pos] & 0x80) return DecodeStatus::Error; // MSB must be 0 per RFC 6455
+        payload_len = 0;
+        for (int i = 0; i < 8; ++i) {
+            payload_len = (payload_len << 8) | buf[pos + i];
+        }
+        pos += 8;
+    }
+
+    if (out.masked) {
+        if (len < pos + 4) return DecodeStatus::Incomplete;
+        std::memcpy(out.mask_key, buf + pos, 4);
+        pos += 4;
+    }
+
+    if (len < pos + payload_len) return DecodeStatus::Incomplete;
+
+    out.payload = buf + pos;
+    out.payload_len = static_cast<std::size_t>(payload_len);
+
+    if (out.masked && unmask_inplace && out.payload_len > 0) {
+        simd::ws_xor_mask(out.payload, out.payload_len, out.mask_key);
+    }
+
+    consumed = pos + out.payload_len;
+    return DecodeStatus::Complete;
+}
+
+std::size_t encode_frame(std::uint8_t* dst, std::size_t cap,
+                         Opcode opcode, const void* payload, std::size_t payload_len,
+                         bool fin, bool mask, const std::uint8_t mask_key[4]) noexcept {
+    std::size_t header_len = 2;
+    if (payload_len <= 125) {
+        header_len = 2;
+    } else if (payload_len <= 65535) {
+        header_len = 4;
+    } else {
+        header_len = 10;
+    }
+    if (mask) header_len += 4;
+
+    if (header_len + payload_len > cap) return 0;
+
+    dst[0] = static_cast<std::uint8_t>((fin ? 0x80 : 0x00) | (static_cast<std::uint8_t>(opcode) & 0x0F));
+    std::size_t pos = 2;
+
+    if (payload_len <= 125) {
+        dst[1] = static_cast<std::uint8_t>((mask ? 0x80 : 0x00) | payload_len);
+    } else if (payload_len <= 65535) {
+        dst[1] = static_cast<std::uint8_t>((mask ? 0x80 : 0x00) | 126);
+        dst[2] = static_cast<std::uint8_t>((payload_len >> 8) & 0xFF);
+        dst[3] = static_cast<std::uint8_t>(payload_len & 0xFF);
+        pos = 4;
+    } else {
+        dst[1] = static_cast<std::uint8_t>((mask ? 0x80 : 0x00) | 127);
+        for (int i = 0; i < 8; ++i) {
+            dst[2 + i] = static_cast<std::uint8_t>((static_cast<std::uint64_t>(payload_len) >> ((7 - i) * 8)) & 0xFF);
+        }
+        pos = 10;
+    }
+
+    if (mask) {
+        std::uint8_t key[4] = {0x12, 0x34, 0x56, 0x78};
+        if (mask_key) std::memcpy(key, mask_key, 4);
+        std::memcpy(dst + pos, key, 4);
+        pos += 4;
+        if (payload_len > 0) {
+            std::memcpy(dst + pos, payload, payload_len);
+            simd::ws_xor_mask(dst + pos, payload_len, key);
+        }
+    } else if (payload_len > 0) {
+        std::memcpy(dst + pos, payload, payload_len);
+    }
+
+    return pos + payload_len;
+}
+
+} // namespace chttp::ws

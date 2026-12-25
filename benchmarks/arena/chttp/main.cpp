@@ -1,0 +1,41 @@
+#include "chttp/chttp.hpp"
+
+#include <cstdlib>
+#include <thread>
+
+using namespace chttp;
+
+int main() {
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 8080;
+    cfg.threads = std::thread::hardware_concurrency();
+    if (cfg.threads == 0) cfg.threads = 1;
+    cfg.backlog = 4096;
+    cfg.pin_threads = true;
+
+    if (const char* p = std::getenv("PORT")) {
+        cfg.port = static_cast<std::uint16_t>(std::atoi(p));
+    }
+    if (const char* t = std::getenv("THREADS")) {
+        int tv = std::atoi(t);
+        if (tv > 0) cfg.threads = static_cast<std::size_t>(tv);
+    }
+
+    HttpServer server(cfg);
+
+    server.router().get("/plaintext", [](const HttpRequest&, Response& res) {
+        res.text("Hello, World!");
+    });
+
+    server.router().get("/json", [](const HttpRequest&, Response& res) {
+        thread_local char buf[128];
+        json::JsonWriter w(buf, sizeof(buf));
+        w.begin_object();
+        w.kv("message", "Hello, World!");
+        w.end_object();
+        res.json(w.view());
+    });
+
+    return server.run() ? 0 : 1;
+}

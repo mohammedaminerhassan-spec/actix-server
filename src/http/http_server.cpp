@@ -1,0 +1,711 @@
+#include "chttp/http/http_server.hpp"
+
+#include <cstring>
+
+#if defined(CHTTP_PLATFORM_WINDOWS)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <winsock2.h>
+  #include <ws2tcpip.h>
+#else
+  #include <netinet/in.h>
+  #include <sys/socket.h>
+  #if defined(CHTTP_PLATFORM_LINUX)
+    #include <pthread.h>
+    #include <sched.h>
+  #endif
+#endif
+
+namespace chttp {
+
+namespace {
+
+void pin_current_thread_to_core(std::size_t worker_id) noexcept {
+#if defined(CHTTP_PLATFORM_LINUX)
+    const unsigned int hw = std::thread::hardware_concurrency();
+    if (hw == 0) return;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(worker_id % hw, &cpuset);
+    pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#else
+    (void)worker_id;
+#endif
+}
+
+} // namespace
+
+HttpServer::HttpServer(ServerConfig cfg) noexcept
+    : cfg_(std::move(cfg)) {
+    if (cfg_.threads == 0) cfg_.threads = 1;
+    workers_.reserve(cfg_.threads);
+    for (std::size_t i = 0; i < cfg_.threads; ++i) {
+        workers_.push_back(std::make_unique<Worker>(this, i, cfg_));
+    }
+}
+
+HttpServer::~HttpServer() noexcept {
+    stop();
+}
+
+void HttpServer::on_websocket(std::string_view path, WsMessageHandler handler) {
+    ws_path_ = std::string(path);
+    ws_handler_ = std::move(handler);
+}
+
+bool HttpServer::enable_tls(std::string_view cert_pem, std::string_view key_pem) noexcept {
+    tls_enabled_ = tls_ctx_.init_server(cert_pem, key_pem, true);
+    return tls_enabled_;
+}
+
+bool HttpServer::bind() noexcept {
+    if (listen_sock_.valid()) return true;
+    net_init();
+    listen_sock_ = TcpSocket::listen_tcp(cfg_.host, cfg_.port, cfg_.backlog, true);
+    if (!listen_sock_.valid()) return false;
+
+    sockaddr_in addr{};
+    socklen_t alen = sizeof(addr);
+#if defined(CHTTP_PLATFORM_WINDOWS)
+    if (::getsockname(static_cast<SOCKET>(listen_sock_.native_handle()),
+                      reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
+        bound_port_ = ntohs(addr.sin_port);
+    }
+#else
+    if (::getsockname(listen_sock_.native_handle(),
+                      reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
+        bound_port_ = ntohs(addr.sin_port);
+    }
+#endif
+    return true;
+}
+
+bool HttpServer::run() noexcept {
+    if (!listen_sock_.valid() && !bind()) return false;
+    running_.store(true, std::memory_order_release);
+
+    // Spawn secondary workers if threads > 1
+    for (std::size_t i = 1; i < workers_.size(); ++i) {
+        Worker* w = workers_[i].get();
+        w->thread = std::thread([this, w]() {
+            if (cfg_.pin_threads) pin_current_thread_to_core(w->id);
+            chttp_socket_t lfd = listen_sock_.native_handle();
+#if defined(CHTTP_PLATFORM_LINUX)
+            if (cfg_.threads > 1 && bound_port_ > 0) {
+                w->listen_sock = TcpSocket::listen_tcp(cfg_.host, bound_port_, cfg_.backlog, true);
+                if (w->listen_sock.valid()) lfd = w->listen_sock.native_handle();
+            }
+#endif
+            w->loop.add(lfd, kEvRead, &HttpServer::on_accept_ev, w);
+            while (running_.load(std::memory_order_acquire)) {
+                w->loop.poll_once(5);
+            }
+            w->loop.remove(lfd);
+            w->listen_sock.close();
+        });
+    }
+
+    // Primary worker runs on caller thread
+    Worker* main_w = workers_[0].get();
+    if (cfg_.pin_threads) pin_current_thread_to_core(main_w->id);
+    main_w->loop.add(listen_sock_.native_handle(), kEvRead, &HttpServer::on_accept_ev, main_w);
+    while (running_.load(std::memory_order_acquire)) {
+        main_w->loop.poll_once(5);
+    }
+    main_w->loop.remove(listen_sock_.native_handle());
+
+    for (std::size_t i = 1; i < workers_.size(); ++i) {
+        if (workers_[i]->thread.joinable()) workers_[i]->thread.join();
+    }
+    return true;
+}
+
+bool HttpServer::start_async() noexcept {
+    if (!listen_sock_.valid() && !bind()) return false;
+    if (running_.load(std::memory_order_acquire)) return true;
+
+    running_.store(true, std::memory_order_release);
+    for (auto& wp : workers_) {
+        Worker* w = wp.get();
+        w->thread = std::thread([this, w]() {
+            if (cfg_.pin_threads) pin_current_thread_to_core(w->id);
+            chttp_socket_t lfd = listen_sock_.native_handle();
+#if defined(CHTTP_PLATFORM_LINUX)
+            if (w->id > 0 && cfg_.threads > 1 && bound_port_ > 0) {
+                w->listen_sock = TcpSocket::listen_tcp(cfg_.host, bound_port_, cfg_.backlog, true);
+                if (w->listen_sock.valid()) lfd = w->listen_sock.native_handle();
+            }
+#endif
+            w->loop.add(lfd, kEvRead, &HttpServer::on_accept_ev, w);
+            while (running_.load(std::memory_order_acquire)) {
+                w->loop.poll_once(5);
+            }
+            w->loop.remove(lfd);
+            w->listen_sock.close();
+        });
+    }
+    return true;
+}
+
+void HttpServer::stop() noexcept {
+    const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
+    for (auto& wp : workers_) {
+        wp->loop.stop();
+    }
+    if (was_running) {
+        for (auto& wp : workers_) {
+            if (wp->thread.joinable()) wp->thread.join();
+        }
+    }
+    listen_sock_.close();
+}
+
+ServerStats HttpServer::stats() const noexcept {
+    ServerStats s;
+    s.conn_struct_size = sizeof(Connection);
+    for (const auto& wp : workers_) {
+        s.total_requests  += wp->total_requests;
+        s.total_bytes_in  += wp->total_bytes_in;
+        s.total_bytes_out += wp->total_bytes_out;
+        s.active_conns    += wp->conn_pool.active();
+        s.pool_bytes      += wp->conn_pool.bytes_reserved();
+        s.ws_messages_in  += wp->ws_messages_in;
+        s.ws_messages_out += wp->ws_messages_out;
+    }
+    return s;
+}
+
+void HttpServer::on_accept_ev(chttp_socket_t, std::uint32_t events, void* ud) noexcept {
+    if (events & kEvRead) {
+        auto* w = static_cast<Worker*>(ud);
+        w->server->handle_accept(w);
+    }
+}
+
+void HttpServer::on_client_ev(chttp_socket_t, std::uint32_t events, void* ud) noexcept {
+    auto* conn = static_cast<Connection*>(ud);
+    conn->worker->server->handle_client_io(conn, events);
+}
+
+void HttpServer::on_idle_timeout(void* ud) noexcept {
+    auto* conn = static_cast<Connection*>(ud);
+    conn->idle_timer = nullptr;
+    conn->worker->server->close_conn(conn);
+}
+
+void HttpServer::handle_accept(Worker* w) noexcept {
+    TcpSocket& lsock = w->listen_sock.valid() ? w->listen_sock : listen_sock_;
+    // Drain accept queue completely until WouldBlock (required for Linux EPOLLET)
+    for (;;) {
+        TcpSocket client = lsock.accept_one();
+        if (!client.valid()) break;
+
+        Connection* conn = w->conn_pool.acquire();
+        if (CHTTP_UNLIKELY(!conn)) {
+            client.close();
+            break;
+        }
+        conn->sock   = std::move(client);
+        conn->worker = w;
+        if (tls_enabled_) {
+            conn->tls = new (std::nothrow) TlsSession(tls_ctx_);
+            if (!conn->tls || !conn->tls->valid()) {
+                w->conn_pool.release(conn);
+                continue;
+            }
+            conn->state = ConnState::TlsHandshake;
+        } else {
+            conn->state = ConnState::Http;
+        }
+
+        if (!w->loop.add(conn->sock.native_handle(), kEvRead, &HttpServer::on_client_ev, conn)) {
+            w->conn_pool.release(conn);
+            continue;
+        }
+
+        if (cfg_.idle_timeout_ms > 0) {
+            conn->idle_timer = w->loop.timers().schedule(
+                cfg_.idle_timeout_ms, &HttpServer::on_idle_timeout, conn, steady_now_ms());
+        }
+    }
+}
+
+void HttpServer::drain_tls_tx(Connection* conn) noexcept {
+    if (!conn->tls) return;
+    std::uint8_t enc_buf[16384];
+    for (;;) {
+        const std::size_t n = conn->tls->drain_encrypted(enc_buf, sizeof(enc_buf));
+        if (n == 0) break;
+        if (!write_raw_or_queue(conn, enc_buf, n)) break;
+    }
+}
+
+bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::size_t len) noexcept {
+    if (len == 0) return true;
+    Worker* w = conn->worker;
+
+    // If there is already queued backpressure data, append to pending_tx
+    if (CHTTP_UNLIKELY(conn->pending_tx != nullptr && !conn->pending_tx->empty())) {
+        if (CHTTP_UNLIKELY(conn->pending_tx->size() - conn->tx_offset + len > cfg_.max_pending_tx)) {
+            conn->state = ConnState::Closing;
+            return false;
+        }
+        conn->pending_tx->append(static_cast<const char*>(data), len);
+        return true;
+    }
+
+    // Fast path: direct non-blocking send with ZERO allocation!
+    const auto* ptr = static_cast<const std::uint8_t*>(data);
+    std::size_t sent_total = 0;
+    while (sent_total < len) {
+        std::size_t nsent = 0;
+        IoResult r = conn->sock.send_some(ptr + sent_total, len - sent_total, nsent);
+        if (r == IoResult::Ok) {
+            sent_total += nsent;
+            w->total_bytes_out += nsent;
+        } else if (r == IoResult::WouldBlock) {
+            const std::size_t rem = len - sent_total;
+            if (CHTTP_UNLIKELY(rem > cfg_.max_pending_tx)) {
+                conn->state = ConnState::Closing;
+                return false;
+            }
+            // Allocate pending_tx ON DEMAND only when socket buffer is full!
+            if (!conn->pending_tx) conn->pending_tx = new (std::nothrow) std::string();
+            if (CHTTP_UNLIKELY(!conn->pending_tx)) {
+                conn->state = ConnState::Closing;
+                return false;
+            }
+            conn->pending_tx->assign(reinterpret_cast<const char*>(ptr + sent_total), rem);
+            conn->tx_offset = 0;
+            w->loop.modify(conn->sock.native_handle(), kEvRead | kEvWrite);
+            return true;
+        } else {
+            conn->state = ConnState::Closing;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HttpServer::write_or_queue(Connection* conn, const void* data, std::size_t len) noexcept {
+    if (len == 0) return true;
+    if (CHTTP_UNLIKELY(conn->tls != nullptr)) {
+        const auto* ptr = static_cast<const std::uint8_t*>(data);
+        std::size_t off = 0;
+        while (off < len) {
+            std::size_t nw = 0;
+            TlsStatus st = conn->tls->write(ptr + off, len - off, nw);
+            drain_tls_tx(conn);
+            if (st == TlsStatus::Ok) {
+                off += nw;
+            } else if (st == TlsStatus::WantWrite) {
+                continue;
+            } else {
+                conn->state = ConnState::Closing;
+                return false;
+            }
+        }
+        return true;
+    }
+    return write_raw_or_queue(conn, data, len);
+}
+
+void HttpServer::flush_pending(Connection* conn) noexcept {
+    if (!conn->pending_tx || conn->pending_tx->empty()) return;
+    Worker* w = conn->worker;
+    const auto* base = reinterpret_cast<const std::uint8_t*>(conn->pending_tx->data());
+    const std::size_t total = conn->pending_tx->size();
+
+    while (conn->tx_offset < total) {
+        std::size_t nsent = 0;
+        IoResult r = conn->sock.send_some(base + conn->tx_offset, total - conn->tx_offset, nsent);
+        if (r == IoResult::Ok) {
+            conn->tx_offset += static_cast<std::uint32_t>(nsent);
+            w->total_bytes_out += nsent;
+        } else if (r == IoResult::WouldBlock) {
+            return;
+        } else {
+            conn->state = ConnState::Closing;
+            return;
+        }
+    }
+    // Reclaim heap memory immediately once drained to keep idle RAM tiny!
+    delete conn->pending_tx;
+    conn->pending_tx = nullptr;
+    conn->tx_offset = 0;
+    w->loop.modify(conn->sock.native_handle(), kEvRead);
+}
+
+void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexcept {
+    if (events & (kEvError | kEvHup)) {
+        close_conn(conn);
+        return;
+    }
+
+    Worker* w = conn->worker;
+
+    if (events & kEvRead) {
+        bool closed = false;
+        // Loop until WouldBlock so Linux EPOLLET never stalls on large bursts
+        for (;;) {
+            std::size_t nread = 0;
+            IoResult r = conn->sock.recv_some(w->recv_buf.data(), w->recv_buf.size(), nread);
+            if (r == IoResult::Ok) {
+                w->total_bytes_in += nread;
+
+                if (cfg_.idle_timeout_ms > 0) {
+                    if (conn->idle_timer) w->loop.timers().cancel(conn->idle_timer);
+                    conn->idle_timer = w->loop.timers().schedule(
+                        cfg_.idle_timeout_ms, &HttpServer::on_idle_timeout, conn, steady_now_ms());
+                }
+
+                if (CHTTP_UNLIKELY(conn->tls != nullptr)) {
+                    conn->tls->feed_encrypted(w->recv_buf.data(), nread);
+                    if (conn->state == ConnState::TlsHandshake) {
+                        TlsStatus hs = conn->tls->do_handshake();
+                        drain_tls_tx(conn);
+                        if (hs == TlsStatus::Ok) {
+                            if (conn->tls->negotiated_alpn() == "h2") {
+                                conn->h2 = new (std::nothrow) h2::Session(h2::Session::Role::Server);
+                                if (!conn->h2) {
+                                    closed = true;
+                                    break;
+                                }
+                                conn->h2->set_request_handler([this, w](std::uint32_t, const HttpRequest& req, Response& resp) {
+                                    RouteParamList params;
+                                    const RouteHandler* handler = router_.match(req.method, req.path, params);
+                                    if (CHTTP_LIKELY(handler != nullptr)) {
+                                        HttpRequest rcopy = req;
+                                        rcopy.params = params;
+                                        (*handler)(rcopy, resp);
+                                    } else {
+                                        resp.text("Not Found", 404);
+                                    }
+                                    ++w->total_requests;
+                                });
+                                conn->h2->start();
+                                if (conn->h2->out_size() > 0) {
+                                    write_or_queue(conn, conn->h2->out_data(), conn->h2->out_size());
+                                    conn->h2->consume_out(conn->h2->out_size());
+                                }
+                                conn->state = ConnState::Http2;
+                            } else {
+                                conn->state = ConnState::Http;
+                            }
+                        } else if (hs == TlsStatus::Error || hs == TlsStatus::Closed) {
+                            closed = true;
+                            break;
+                        } else {
+                            continue;
+                        }
+                    }
+                    // Decrypt all available TLS records into shared recv_buf
+                    std::uint8_t plain[16384];
+                    for (;;) {
+                        std::size_t dn = 0;
+                        TlsStatus st = conn->tls->read(plain, sizeof(plain), dn);
+                        if (st == TlsStatus::Ok && dn > 0) {
+                            if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
+                                if (conn->partial_rx->size() + dn > cfg_.max_body_size + cfg_.max_header_size) {
+                                    conn->state = ConnState::Closing;
+                                    break;
+                                }
+                                conn->partial_rx->append(reinterpret_cast<const char*>(plain), dn);
+                                auto* ptr = reinterpret_cast<std::uint8_t*>(conn->partial_rx->data());
+                                const std::size_t len = conn->partial_rx->size();
+                                if (conn->state == ConnState::Http) process_http(conn, ptr, len);
+                                else if (conn->state == ConnState::Http2) process_h2(conn, ptr, len);
+                                else if (conn->state == ConnState::WebSocket) process_ws(conn, ptr, len);
+                            } else {
+                                if (conn->state == ConnState::Http) process_http(conn, plain, dn);
+                                else if (conn->state == ConnState::Http2) process_h2(conn, plain, dn);
+                                else if (conn->state == ConnState::WebSocket) process_ws(conn, plain, dn);
+                            }
+                        } else if (st == TlsStatus::WantRead || st == TlsStatus::WantWrite) {
+                            drain_tls_tx(conn);
+                            break;
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if (closed || conn->state == ConnState::Closing) break;
+                    continue;
+                }
+
+                if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
+                    if (conn->partial_rx->size() + nread > cfg_.max_body_size + cfg_.max_header_size) {
+                        conn->state = ConnState::Closing;
+                        break;
+                    }
+                    conn->partial_rx->append(reinterpret_cast<const char*>(w->recv_buf.data()), nread);
+                    auto* ptr = reinterpret_cast<std::uint8_t*>(conn->partial_rx->data());
+                    const std::size_t len = conn->partial_rx->size();
+                    if (conn->state == ConnState::Http) process_http(conn, ptr, len);
+                    else if (conn->state == ConnState::WebSocket) process_ws(conn, ptr, len);
+                } else {
+                    if (conn->state == ConnState::Http) process_http(conn, w->recv_buf.data(), nread);
+                    else if (conn->state == ConnState::WebSocket) process_ws(conn, w->recv_buf.data(), nread);
+                }
+                if (conn->state == ConnState::Closing) break;
+            } else if (r == IoResult::WouldBlock) {
+                break;
+            } else {
+                closed = true;
+                break;
+            }
+        }
+
+        if (closed && (!conn->pending_tx || conn->pending_tx->empty())) {
+            close_conn(conn);
+            return;
+        }
+    }
+
+    if (events & kEvWrite) {
+        flush_pending(conn);
+    }
+
+    if (conn->state == ConnState::Closing && (!conn->pending_tx || conn->pending_tx->empty())) {
+        close_conn(conn);
+    }
+}
+
+void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t len) noexcept {
+    Worker* w = conn->worker;
+    std::size_t offset = 0;
+
+    // Fast response batching (corking) into worker's shared send_buf!
+    std::size_t cork_pos = 0;
+    const std::size_t cork_cap = w->send_buf.size();
+    HttpRequest req;
+    Response resp;
+
+    while (offset < len && conn->state == ConnState::Http) {
+        std::string_view view(reinterpret_cast<const char*>(data + offset), len - offset);
+        std::size_t consumed = 0;
+        ParseResult pr = Http1Parser::parse_request(view, req, consumed);
+
+        if (pr == ParseResult::Incomplete) {
+            // Save incomplete tail ON DEMAND only for split TCP packets
+            if (CHTTP_UNLIKELY(view.size() > cfg_.max_body_size + cfg_.max_header_size)) {
+                char err_buf[256];
+                Http1Builder b(err_buf, sizeof(err_buf));
+                auto resp_sv = b.build_response(413, "text/plain", "Payload Too Large", false);
+                if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+                write_or_queue(conn, resp_sv.data(), resp_sv.size());
+                conn->state = ConnState::Closing;
+                return;
+            }
+            if (!conn->partial_rx) {
+                conn->partial_rx = new (std::nothrow) std::string(view);
+            } else if (offset > 0) {
+                conn->partial_rx->erase(0, offset);
+            }
+            if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+            return;
+        }
+
+        if (CHTTP_UNLIKELY(req.content_length > cfg_.max_body_size)) {
+            char err_buf[256];
+            Http1Builder b(err_buf, sizeof(err_buf));
+            auto resp_sv = b.build_response(413, "text/plain", "Payload Too Large", false);
+            if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+            write_or_queue(conn, resp_sv.data(), resp_sv.size());
+            conn->state = ConnState::Closing;
+            break;
+        }
+
+        if (pr == ParseResult::Error) {
+            char err_buf[256];
+            Http1Builder b(err_buf, sizeof(err_buf));
+            auto resp_sv = b.build_response(400, "text/plain", "Bad Request", false);
+            if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+            write_or_queue(conn, resp_sv.data(), resp_sv.size());
+            conn->state = ConnState::Closing;
+            break;
+        }
+
+        // WebSocket Upgrade (RFC 6455)
+        if (req.is_websocket && !ws_path_.empty() && req.path == ws_path_) {
+            std::string_view key = req.get_header("Sec-WebSocket-Key");
+            if (!key.empty()) {
+                if (cork_pos > 0) {
+                    write_or_queue(conn, w->send_buf.data(), cork_pos);
+                    cork_pos = 0;
+                }
+                char hs_buf[512];
+                std::size_t n = ws::build_handshake_response(key, hs_buf, sizeof(hs_buf));
+                if (n > 0) {
+                    write_or_queue(conn, hs_buf, n);
+                    conn->state = ConnState::WebSocket;
+                    offset += consumed;
+                    // Process any pipelined WS frames right away (erase HTTP prefix first so partial_rx stays aligned!)
+                    if (offset < len) {
+                        if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
+                            conn->partial_rx->erase(0, offset);
+                            process_ws(conn, reinterpret_cast<std::uint8_t*>(conn->partial_rx->data()),
+                                       conn->partial_rx->size());
+                        } else {
+                            process_ws(conn, data + offset, len - offset);
+                        }
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Route & invoke handler with O(1) arena reset
+        w->arena.reset();
+        resp.reset();
+        const RouteHandler* handler = router_.match(req.method, req.path, req.params);
+        if (CHTTP_LIKELY(handler != nullptr)) {
+            (*handler)(req, resp);
+        } else {
+            resp.text("Not Found", 404);
+        }
+
+        const std::string_view body = resp.body();
+        const std::size_t est_size = body.size() + 256 + resp.extra_headers.size() * 64;
+
+        if (CHTTP_LIKELY(cork_pos + est_size <= cork_cap)) {
+            Http1Builder builder(w->send_buf.data() + cork_pos, cork_cap - cork_pos);
+            auto wire = builder.build_response(
+                resp.status_code, resp.content_type, body,
+                req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size());
+            cork_pos += wire.size();
+        } else {
+            if (cork_pos > 0) {
+                write_or_queue(conn, w->send_buf.data(), cork_pos);
+                cork_pos = 0;
+            }
+            char* out_ptr = w->arena.alloc_chars(est_size);
+            Http1Builder builder(out_ptr, est_size);
+            auto wire = builder.build_response(
+                resp.status_code, resp.content_type, body,
+                req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size());
+            if (!wire.empty()) write_or_queue(conn, wire.data(), wire.size());
+        }
+
+        offset += consumed;
+        ++w->total_requests;
+
+        if (!req.keep_alive) {
+            conn->state = ConnState::Closing;
+            break;
+        }
+    }
+
+    if (cork_pos > 0) {
+        write_or_queue(conn, w->send_buf.data(), cork_pos);
+    }
+
+    if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
+        delete conn->partial_rx;
+        conn->partial_rx = nullptr;
+    }
+}
+
+void HttpServer::process_h2(Connection* conn, std::uint8_t* data, std::size_t len) noexcept {
+    if (!conn->h2) {
+        conn->state = ConnState::Closing;
+        return;
+    }
+    if (!conn->h2->feed(data, len)) {
+        if (conn->h2->out_size() > 0) {
+            write_or_queue(conn, conn->h2->out_data(), conn->h2->out_size());
+            conn->h2->consume_out(conn->h2->out_size());
+        }
+        conn->state = ConnState::Closing;
+        return;
+    }
+    if (conn->h2->out_size() > 0) {
+        write_or_queue(conn, conn->h2->out_data(), conn->h2->out_size());
+        conn->h2->consume_out(conn->h2->out_size());
+    }
+}
+
+void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t len) noexcept {
+    Worker* w = conn->worker;
+    std::size_t offset = 0;
+
+    while (offset < len && conn->state == ConnState::WebSocket) {
+        ws::Frame frame;
+        std::size_t consumed = 0;
+        ws::DecodeStatus st = ws::decode_frame(data + offset, len - offset, frame, consumed, true);
+
+        if (st == ws::DecodeStatus::Incomplete) {
+            std::string_view rem(reinterpret_cast<const char*>(data + offset), len - offset);
+            if (!conn->partial_rx) conn->partial_rx = new (std::nothrow) std::string(rem);
+            else if (offset > 0) conn->partial_rx->erase(0, offset);
+            return;
+        }
+        if (st == ws::DecodeStatus::Error || !frame.masked) {
+            // RFC 6455: client->server frames MUST be masked
+            conn->state = ConnState::Closing;
+            break;
+        }
+
+        ++w->ws_messages_in;
+
+        if (frame.opcode == ws::Opcode::Close) {
+            std::uint8_t close_frame[4];
+            std::size_t n = ws::encode_frame(close_frame, sizeof(close_frame), ws::Opcode::Close, nullptr, 0);
+            write_or_queue(conn, close_frame, n);
+            conn->state = ConnState::Closing;
+            break;
+        } else if (frame.opcode == ws::Opcode::Ping) {
+            std::uint8_t pong_buf[132];
+            std::size_t n = ws::encode_frame(pong_buf, sizeof(pong_buf), ws::Opcode::Pong,
+                                             frame.payload, frame.payload_len < 125 ? frame.payload_len : 125);
+            write_or_queue(conn, pong_buf, n);
+        } else if (frame.opcode == ws::Opcode::Text || frame.opcode == ws::Opcode::Binary) {
+            if (cfg_.validate_ws_utf8 && frame.opcode == ws::Opcode::Text) {
+                if (CHTTP_UNLIKELY(!ws::validate_utf8(frame.as_text()))) {
+                    conn->state = ConnState::Closing;
+                    break;
+                }
+            }
+            if (ws_handler_) {
+                std::string reply;
+                ws::Opcode reply_op = frame.opcode;
+                ws_handler_(frame.opcode, frame.as_text(), reply, reply_op);
+                if (!reply.empty()) {
+                    const std::size_t need = reply.size() + 16;
+                    std::uint8_t* dst = (need <= w->send_buf.size())
+                                            ? reinterpret_cast<std::uint8_t*>(w->send_buf.data())
+                                            : reinterpret_cast<std::uint8_t*>(w->arena.alloc_chars(need));
+                    const std::size_t cap = (need <= w->send_buf.size()) ? w->send_buf.size() : need;
+                    const std::size_t n = ws::encode_frame(dst, cap, reply_op, reply.data(), reply.size(), true, false);
+                    if (n > 0) {
+                        write_or_queue(conn, dst, n);
+                        ++w->ws_messages_out;
+                    }
+                }
+            }
+        }
+        offset += consumed;
+    }
+
+    if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
+        delete conn->partial_rx;
+        conn->partial_rx = nullptr;
+    }
+}
+
+void HttpServer::close_conn(Connection* conn) noexcept {
+    if (!conn) return;
+    Worker* w = conn->worker;
+    w->ws_hub.unsubscribe_all(conn);
+    if (conn->idle_timer) {
+        w->loop.timers().cancel(conn->idle_timer);
+        conn->idle_timer = nullptr;
+    }
+    w->loop.remove(conn->sock.native_handle());
+    conn->sock.close();
+    w->conn_pool.release(conn);
+}
+
+} // namespace chttp

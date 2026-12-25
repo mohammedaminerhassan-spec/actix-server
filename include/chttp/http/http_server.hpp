@@ -1,0 +1,183 @@
+#pragma once
+
+#include "chttp/core/arena.hpp"
+#include "chttp/core/config.hpp"
+#include "chttp/core/date_cache.hpp"
+#include "chttp/core/event_loop.hpp"
+#include "chttp/core/pool.hpp"
+#include "chttp/core/ring_buffer.hpp"
+#include "chttp/core/socket.hpp"
+#include "chttp/http/http1_builder.hpp"
+#include "chttp/http/http1_parser.hpp"
+#include "chttp/http/http2_session.hpp"
+#include "chttp/http/router.hpp"
+#include "chttp/tls/tls_context.hpp"
+#include "chttp/ws/websocket.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace chttp {
+
+struct ServerConfig {
+    std::string   host            = "127.0.0.1";
+    std::uint16_t port            = 8080;
+    std::size_t   threads         = 1;            // Thread-per-core worker count
+    std::size_t   max_conns       = 16384;        // Fixed slab pool ceiling per worker
+    std::size_t   recv_buf_size   = 65536;        // Shared per-worker recv buffer (64 KB)
+    std::size_t   send_buf_size   = 65536;        // Shared per-worker cork/send buffer (64 KB)
+    std::size_t   arena_size      = kDefaultArenaSize; // Shared per-worker request arena
+    std::uint64_t idle_timeout_ms = 30000;
+    std::size_t   max_body_size   = 1024 * 1024;  // 1 MB DoS guard
+    std::size_t   max_header_size = 16 * 1024;    // 16 KB Slowloris guard
+    std::size_t   max_pending_tx  = 4 * 1024 * 1024; // 4 MB backpressure cap
+    int           backlog         = 4096;
+    bool          validate_ws_utf8 = true;
+    bool          pin_threads      = true;           // Pin each worker to a CPU core (Linux)
+};
+
+struct ServerStats {
+    std::uint64_t total_requests   = 0;
+    std::uint64_t total_bytes_in   = 0;
+    std::uint64_t total_bytes_out  = 0;
+    std::uint64_t active_conns     = 0;
+    std::uint64_t pool_bytes       = 0;
+    std::uint64_t ws_messages_in   = 0;
+    std::uint64_t ws_messages_out  = 0;
+    std::size_t   conn_struct_size = 0;
+};
+
+using WsMessageHandler = std::function<void(ws::Opcode opcode, std::string_view payload,
+                                            std::string& reply_out, ws::Opcode& reply_opcode)>;
+
+// ============================================================================
+// Ultra-Low-RAM Thread-Per-Core HttpServer (uWebSockets-style Architecture)
+// ----------------------------------------------------------------------------
+// - SHARED per-worker recv buffer + send cork buffer + request arena!
+// - ON-DEMAND pending send buffer (allocated ONLY on EAGAIN/WouldBlock).
+// - Idle WebSocket connection footprint drops from ~40 KB -> ~128 bytes!
+// - Zero std::atomic on the request hot path (plain per-worker counters).
+// - Fixed ObjectPool<Connection> guarantees predictable constant memory.
+// ============================================================================
+class HttpServer {
+public:
+    explicit HttpServer(ServerConfig cfg = {}) noexcept;
+    ~HttpServer() noexcept;
+
+    HttpServer(const HttpServer&) = delete;
+    HttpServer& operator=(const HttpServer&) = delete;
+
+    Router& router() noexcept { return router_; }
+    void on_websocket(std::string_view path, WsMessageHandler handler);
+
+    // Optional TLS configuration (OpenSSL TLS 1.3 + ALPN)
+    bool enable_tls(std::string_view cert_pem, std::string_view key_pem) noexcept;
+
+    // Bind listening socket (useful when cfg.port == 0 for ephemeral tests)
+    bool bind() noexcept;
+    [[nodiscard]] std::uint16_t bound_port() const noexcept { return bound_port_; }
+
+    // Blocking run on current thread (or spawns N workers if cfg.threads > 1)
+    bool run() noexcept;
+    bool start_async() noexcept;
+    void stop() noexcept;
+
+    [[nodiscard]] ServerStats stats() const noexcept;
+
+private:
+    enum class ConnState : std::uint8_t {
+        TlsHandshake = 0,
+        Http,
+        Http2,
+        WebSocket,
+        Closing
+    };
+
+    struct Worker;
+
+    // Ultra-compact Connection struct (allocated buffers only on demand!)
+    struct Connection {
+        TcpSocket              sock;
+        TimerWheel::TimerNode* idle_timer = nullptr;
+        Worker*                worker     = nullptr;
+        std::string*           pending_tx = nullptr; // Allocated ONLY on backpressure!
+        std::string*           partial_rx = nullptr; // Allocated ONLY on split frame/req!
+        TlsSession*            tls        = nullptr; // Allocated ONLY when TLS is enabled!
+        h2::Session*           h2         = nullptr; // Allocated ONLY when ALPN == "h2"!
+        std::uint32_t          tx_offset  = 0;
+        ConnState              state      = ConnState::Http;
+        bool                   keep_alive = true;
+
+        Connection() noexcept = default;
+        ~Connection() noexcept {
+            delete h2;
+            delete tls;
+            delete pending_tx;
+            delete partial_rx;
+        }
+    };
+
+    struct alignas(kCacheLineSize) Worker {
+        HttpServer*            server = nullptr;
+        std::size_t            id     = 0;
+        TcpSocket              listen_sock; // Per-worker SO_REUSEPORT socket on Linux
+        EventLoop              loop;
+        ObjectPool<Connection> conn_pool;
+        std::vector<std::uint8_t> recv_buf;
+        std::vector<char>      send_buf;
+        Arena                  arena;
+        ws::BroadcastHub       ws_hub;
+        std::thread            thread;
+
+        // Plain non-atomic hot-path counters (zero cache-line bouncing!)
+        std::uint64_t total_requests  = 0;
+        std::uint64_t total_bytes_in  = 0;
+        std::uint64_t total_bytes_out = 0;
+        std::uint64_t ws_messages_in  = 0;
+        std::uint64_t ws_messages_out = 0;
+
+        Worker(HttpServer* srv, std::size_t worker_id, const ServerConfig& cfg) noexcept
+            : server(srv)
+            , id(worker_id)
+            , loop(cfg.max_conns + 16)
+            , conn_pool(cfg.max_conns)
+            , recv_buf(cfg.recv_buf_size)
+            , send_buf(cfg.send_buf_size)
+            , arena(cfg.arena_size) {}
+    };
+
+    static void on_accept_ev(chttp_socket_t fd, std::uint32_t events, void* ud) noexcept;
+    static void on_client_ev(chttp_socket_t fd, std::uint32_t events, void* ud) noexcept;
+    static void on_idle_timeout(void* ud) noexcept;
+
+    void handle_accept(Worker* w) noexcept;
+    void handle_client_io(Connection* conn, std::uint32_t events) noexcept;
+    void process_http(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;
+    void process_h2(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;
+    void process_ws(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;
+    bool write_or_queue(Connection* conn, const void* data, std::size_t len) noexcept;
+    bool write_raw_or_queue(Connection* conn, const void* data, std::size_t len) noexcept;
+    void drain_tls_tx(Connection* conn) noexcept;
+    void flush_pending(Connection* conn) noexcept;
+    void close_conn(Connection* conn) noexcept;
+
+    ServerConfig                         cfg_;
+    Router                               router_;
+    WsMessageHandler                     ws_handler_;
+    std::string                          ws_path_;
+    TlsContext                           tls_ctx_;
+    bool                                 tls_enabled_ = false;
+    TcpSocket                            listen_sock_;
+    std::uint16_t                        bound_port_  = 0;
+    std::vector<std::unique_ptr<Worker>> workers_;
+    std::atomic<bool>                    running_{false};
+};
+
+} // namespace chttp

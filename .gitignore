@@ -1,0 +1,21 @@
+# Build outputs
+build/
+cmake-build-*/
+target/
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Benchmark artifacts
+benchmarks/arena/deps/
+benchmarks/arena/results/
+*.log
