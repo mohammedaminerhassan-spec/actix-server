@@ -99,8 +99,11 @@ bool HttpServer::run() noexcept {
 #endif
             w->loop.add(lfd, kEvRead, &HttpServer::on_accept_ev, w);
             while (running_.load(std::memory_order_acquire)) {
-                DateCache::refresh();
                 w->now_ms = steady_now_ms();
+                if (CHTTP_UNLIKELY(w->now_ms - w->last_date_ms >= 1000)) {
+                    w->last_date_ms = w->now_ms;
+                    DateCache::refresh();
+                }
                 w->loop.poll_once(50);
             }
             w->loop.remove(lfd);
@@ -113,8 +116,11 @@ bool HttpServer::run() noexcept {
     if (cfg_.pin_threads) pin_current_thread_to_core(main_w->id);
     main_w->loop.add(listen_sock_.native_handle(), kEvRead, &HttpServer::on_accept_ev, main_w);
     while (running_.load(std::memory_order_acquire)) {
-        DateCache::refresh();
         main_w->now_ms = steady_now_ms();
+        if (CHTTP_UNLIKELY(main_w->now_ms - main_w->last_date_ms >= 1000)) {
+            main_w->last_date_ms = main_w->now_ms;
+            DateCache::refresh();
+        }
         main_w->loop.poll_once(50);
     }
     main_w->loop.remove(listen_sock_.native_handle());
@@ -143,8 +149,11 @@ bool HttpServer::start_async() noexcept {
 #endif
             w->loop.add(lfd, kEvRead, &HttpServer::on_accept_ev, w);
             while (running_.load(std::memory_order_acquire)) {
-                DateCache::refresh();
                 w->now_ms = steady_now_ms();
+                if (CHTTP_UNLIKELY(w->now_ms - w->last_date_ms >= 1000)) {
+                    w->last_date_ms = w->now_ms;
+                    DateCache::refresh();
+                }
                 w->loop.poll_once(50);
             }
             w->loop.remove(lfd);

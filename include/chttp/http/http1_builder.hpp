@@ -70,34 +70,35 @@ public:
         reset();
         overflow_ = false;
 
-        // Fast-path for 200 OK (95%+ of traffic)
+        // Fast-path for 200 OK (95%+ of traffic) — fused prefix write
         if (CHTTP_LIKELY(status_code == 200)) {
-            write_raw("HTTP/1.1 200 OK\r\n", 17);
+            write_raw("HTTP/1.1 200 OK\r\nServer: Chttp\r\n", 32);
         } else {
             write_raw("HTTP/1.1 ", 9);
             write_uint(static_cast<std::size_t>(status_code));
             write_raw(" ", 1);
             write_raw(status_reason(status_code));
-            write_raw("\r\n", 2);
+            write_raw("\r\nServer: Chttp\r\n", 17);
         }
 
-        write_raw("Server: Chttp\r\n", 15);
         write_raw(DateCache::header_line());
         if (!content_type.empty()) {
             write_raw("Content-Type: ", 14);
             write_raw(content_type);
-            write_raw("\r\n", 2);
-        }
-
-        write_raw("Content-Length: ", 16);
-        write_uint(body.size());
-        write_raw("\r\n", 2);
-
-        if (CHTTP_LIKELY(keep_alive)) {
-            write_raw("Connection: keep-alive\r\n", 24);
+            write_raw("\r\nContent-Length: ", 18);
         } else {
-            write_raw("Connection: close\r\n", 19);
+            write_raw("Content-Length: ", 16);
         }
+        write_uint(body.size());
+
+        if (CHTTP_LIKELY(keep_alive && extra_count == 0)) {
+            write_raw("\r\nConnection: keep-alive\r\n\r\n", 28);
+            if (!body.empty()) write_raw(body);
+            return overflow_ ? std::string_view{} : view();
+        }
+
+        write_raw(keep_alive ? "\r\nConnection: keep-alive\r\n" : "\r\nConnection: close\r\n",
+                  keep_alive ? 26 : 21);
 
         for (std::size_t i = 0; i < extra_count; ++i) {
             write_header(extra[i].name, extra[i].value);

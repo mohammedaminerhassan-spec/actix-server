@@ -136,7 +136,8 @@ private:
         Arena                  arena;
         ws::BroadcastHub       ws_hub;
         std::thread            thread;
-        std::uint64_t          now_ms = 0; // Cached once per event loop poll
+        std::uint64_t          now_ms       = 0; // Cached once per event loop poll
+        std::uint64_t          last_date_ms = 0;
 
         // Plain non-atomic hot-path counters (zero cache-line bouncing!)
         std::uint64_t total_requests  = 0;
