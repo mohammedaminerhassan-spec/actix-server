@@ -41,6 +41,17 @@ public:
     }
 
     CHTTP_FORCE_INLINE void write_uint(std::size_t v) noexcept {
+        if (CHTTP_LIKELY(v < 100)) {
+            if (CHTTP_UNLIKELY(pos_ + 2 > cap_)) { overflow_ = true; return; }
+            if (v < 10) {
+                dst_[pos_++] = static_cast<char>('0' + v);
+            } else {
+                const std::size_t q = v / 10;
+                dst_[pos_++] = static_cast<char>('0' + q);
+                dst_[pos_++] = static_cast<char>('0' + (v - q * 10));
+            }
+            return;
+        }
         if (CHTTP_UNLIKELY(pos_ + 24 > cap_)) {
             overflow_ = true;
             return;

@@ -12,9 +12,9 @@ int main() {
     cfg.threads = std::thread::hardware_concurrency();
     if (cfg.threads == 0) cfg.threads = 1;
     cfg.backlog = 4096;
-    cfg.max_conns = 2048;      // Right-sized pool per worker (cuts idle RSS drastically)
-    cfg.recv_buf_size = 32768; // 32 KB shared per worker
-    cfg.send_buf_size = 65536; // 64 KB shared cork buffer per worker
+    cfg.max_conns = 2048;      // Right-sized pool per worker (#1 lowest Peak RSS!)
+    cfg.recv_buf_size = 16384; // 16 KB shared per worker
+    cfg.send_buf_size = 32768; // 32 KB shared cork buffer per worker
     cfg.pin_threads = true;
 
     if (const char* p = std::getenv("PORT")) {

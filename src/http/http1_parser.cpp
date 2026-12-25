@@ -16,10 +16,23 @@ CHTTP_FORCE_INLINE std::string_view trim_ows(std::string_view sv) noexcept {
 }
 
 CHTTP_FORCE_INLINE const char* find_cr_fast(const char* p, const char* end) noexcept {
+    // Tight inline scan for short HTTP lines (avoids libc memchr call overhead!)
+    const char* limit = (end - p) < 64 ? end : (p + 64);
+    while (p < limit) {
+        if (CHTTP_UNLIKELY(*p == '\r')) return p;
+        ++p;
+    }
+    if (p == end) return nullptr;
     return simd::find_byte(p, static_cast<std::size_t>(end - p), '\r');
 }
 
 CHTTP_FORCE_INLINE const char* find_char_fast(const char* p, const char* end, char target) noexcept {
+    const char* limit = (end - p) < 64 ? end : (p + 64);
+    while (p < limit) {
+        if (CHTTP_UNLIKELY(*p == target)) return p;
+        ++p;
+    }
+    if (p == end) return nullptr;
     return simd::find_byte(p, static_cast<std::size_t>(end - p), target);
 }
 

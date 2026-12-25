@@ -104,7 +104,7 @@ bool HttpServer::run() noexcept {
                     w->last_date_ms = w->now_ms;
                     DateCache::refresh();
                 }
-                w->loop.poll_once(50);
+                w->loop.poll_once(50, w->now_ms);
             }
             w->loop.remove(lfd);
             w->listen_sock.close();
@@ -121,7 +121,7 @@ bool HttpServer::run() noexcept {
             main_w->last_date_ms = main_w->now_ms;
             DateCache::refresh();
         }
-        main_w->loop.poll_once(50);
+        main_w->loop.poll_once(50, main_w->now_ms);
     }
     main_w->loop.remove(listen_sock_.native_handle());
 
@@ -154,7 +154,7 @@ bool HttpServer::start_async() noexcept {
                     w->last_date_ms = w->now_ms;
                     DateCache::refresh();
                 }
-                w->loop.poll_once(50);
+                w->loop.poll_once(50, w->now_ms);
             }
             w->loop.remove(lfd);
             w->listen_sock.close();

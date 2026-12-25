@@ -4,6 +4,7 @@
 #include "chttp/core/memory.hpp"
 #include "chttp/http/http_types.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -74,7 +75,7 @@ using RouteHandler = std::function<void(const HttpRequest&, Response&)>;
 // ============================================================================
 class Router {
 public:
-    Router() noexcept = default;
+    Router() noexcept;
 
     void add(HttpMethod method, std::string_view pattern, RouteHandler handler);
 
@@ -122,7 +123,8 @@ private:
         TrieNode root;
     };
 
-    MethodTable tables_[kMethodCount];
+    std::uint64_t id_ = 0;
+    MethodTable   tables_[kMethodCount];
 
     static bool match_node(const TrieNode& node, std::string_view remaining,
                            RouteParamList& params, const RouteHandler*& out) noexcept;

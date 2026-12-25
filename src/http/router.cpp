@@ -4,6 +4,8 @@ namespace chttp {
 
 namespace {
 
+std::atomic<std::uint64_t> g_next_router_id{1};
+
 std::string_view next_segment(std::string_view& path) noexcept {
     while (!path.empty() && path.front() == '/') path.remove_prefix(1);
     if (path.empty()) return {};
@@ -19,6 +21,8 @@ std::string_view next_segment(std::string_view& path) noexcept {
 }
 
 } // namespace
+
+Router::Router() noexcept : id_(g_next_router_id.fetch_add(1, std::memory_order_relaxed)) {}
 
 void Router::add(HttpMethod method, std::string_view pattern, RouteHandler handler) {
     const auto idx = static_cast<std::size_t>(method);
@@ -116,10 +120,23 @@ const RouteHandler* Router::match(HttpMethod method, std::string_view path,
 
     const auto& table = tables_[idx];
 
-    // O(1) zero-allocation transparent static route lookup!
+    // O(1) zero-allocation transparent static route lookup with safe per-thread hot-route slot
     if (CHTTP_LIKELY(!table.static_routes.empty())) {
+        thread_local std::uint64_t       tl_router_id = 0;
+        thread_local HttpMethod          tl_method    = HttpMethod::UNKNOWN;
+        thread_local std::string_view    tl_path{};
+        thread_local const RouteHandler* tl_handler   = nullptr;
+
+        if (CHTTP_LIKELY(tl_router_id == id_ && tl_method == method && tl_path == path && tl_handler != nullptr)) {
+            return tl_handler;
+        }
+
         auto it = table.static_routes.find(path);
         if (it != table.static_routes.end()) {
+            tl_router_id = id_;
+            tl_method    = method;
+            tl_path      = it->first;
+            tl_handler   = &it->second;
             return &it->second;
         }
     }

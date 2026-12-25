@@ -114,7 +114,7 @@ bool EventLoop::remove(chttp_socket_t fd) noexcept {
 #endif
 }
 
-int EventLoop::poll_once(int timeout_ms) noexcept {
+int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
 #if defined(CHTTP_PLATFORM_LINUX)
     if (epoll_fd_ < 0) return -1;
     static constexpr int kMaxEvents = 256;
@@ -142,13 +142,13 @@ int EventLoop::poll_once(int timeout_ms) noexcept {
             if (stack_disp[i].cb) stack_disp[i].cb(stack_disp[i].fd, stack_disp[i].rev, stack_disp[i].ud);
         }
     }
-    timers_.tick(steady_now_ms());
+    timers_.tick(now_ms_hint ? now_ms_hint : steady_now_ms());
     return n;
 #elif defined(CHTTP_PLATFORM_WINDOWS)
     const std::size_t count = entries_.size();
     if (count == 0) {
         if (timeout_ms > 0) ::Sleep(static_cast<DWORD>(timeout_ms));
-        timers_.tick(steady_now_ms());
+        timers_.tick(now_ms_hint ? now_ms_hint : steady_now_ms());
         return 0;
     }
 
@@ -201,11 +201,11 @@ int EventLoop::poll_once(int timeout_ms) noexcept {
             }
         }
     }
-    timers_.tick(steady_now_ms());
+    timers_.tick(now_ms_hint ? now_ms_hint : steady_now_ms());
     return n;
 #else
     (void)timeout_ms;
-    timers_.tick(steady_now_ms());
+    timers_.tick(now_ms_hint ? now_ms_hint : steady_now_ms());
     return 0;
 #endif
 }

@@ -41,7 +41,7 @@ public:
     bool remove(chttp_socket_t fd) noexcept;
 
     // Poll once with timeout_ms; returns number of events dispatched
-    int poll_once(int timeout_ms = 10) noexcept;
+    int poll_once(int timeout_ms = 10, std::uint64_t now_ms_hint = 0) noexcept;
 
     // Run until stop() is called
     void run() noexcept;
