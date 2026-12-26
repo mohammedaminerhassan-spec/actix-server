@@ -103,7 +103,8 @@ public:
                                                        bool keep_alive = true,
                                                        const Header* extra = nullptr,
                                                        std::size_t extra_count = 0,
-                                                       std::optional<std::size_t> content_length_override = std::nullopt) noexcept {
+                                                       std::optional<std::size_t> content_length_override = std::nullopt,
+                                                       bool send_date = true) noexcept {
         reset();
         overflow_ = false;
 
@@ -121,7 +122,7 @@ public:
             write_raw("\r\n", 2);
         }
 
-        write_raw(DateCache::header_line());
+        if (CHTTP_LIKELY(send_date)) write_raw(DateCache::header_line());
         if (!content_type.empty()) {
             write_raw("Content-Type: ", 14);
             write_raw(content_type);

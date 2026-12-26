@@ -23,6 +23,7 @@ int main() {
     cfg.recv_buf_size = 16384; // 16 KB shared per worker
     cfg.send_buf_size = 32768; // 32 KB shared cork buffer per worker
     cfg.pin_threads = false; // Allow Linux scheduler to avoid wrk cores on shared 4-core host
+    cfg.send_date_header = false; // Minimal wire like Cinatra's defaults (library default stays true)
 
     if (const char* p = std::getenv("PORT")) {
         cfg.port = static_cast<std::uint16_t>(std::atoi(p));

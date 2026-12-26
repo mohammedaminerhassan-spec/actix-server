@@ -41,6 +41,7 @@ struct ServerConfig {
     int           backlog         = 4096;
     bool          validate_ws_utf8 = true;
     bool          pin_threads      = false;          // Opt-in CPU pinning (best on isolated/dedicated hosts)
+    bool          send_date_header = true;           // RFC 9110 Date header; disable for minimal wire (37 B/resp)
 };
 
 struct ServerStats {

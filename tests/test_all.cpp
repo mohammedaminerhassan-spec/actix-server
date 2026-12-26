@@ -122,6 +122,15 @@ static void test_http1_parser_and_builder() {
     CHECK(rv.body == "{\"ok\":true}");
     CHECK(rv.keep_alive);
 
+    // send_date=false: no Date header on the wire, still parses cleanly.
+    auto resp_wire2 = builder.build_response(200, "application/json", "{\"ok\":true}", true, nullptr, 0, std::nullopt, false);
+    CHECK(!resp_wire2.empty());
+    CHECK(resp_wire2.find("Date:") == std::string_view::npos);
+    HttpResponseView rv2;
+    std::size_t rcons2 = 0;
+    CHECK(Http1Parser::parse_response(resp_wire2, rv2, rcons2) == ParseResult::Complete);
+    CHECK(rv2.status_code == 200 && rv2.body == "{\"ok\":true}");
+
     // Chunked decoder
     constexpr std::string_view chunked = "5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n";
     char dec[64]{};

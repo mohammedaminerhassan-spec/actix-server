@@ -14,6 +14,9 @@
   #if defined(CHTTP_PLATFORM_LINUX)
     #include <pthread.h>
     #include <sched.h>
+    #if defined(__GLIBC__)
+      #include <malloc.h> // malloc_trim
+    #endif
   #endif
 #endif
 
@@ -123,6 +126,11 @@ bool HttpServer::bind() noexcept {
                       reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
         bound_port_ = ntohs(addr.sin_port);
     }
+#endif
+#if defined(CHTTP_PLATFORM_LINUX) && defined(__GLIBC__)
+    // Return transient startup heap pages (router registration, worker
+    // construction churn) to the OS before serving: lower idle RSS.
+    ::malloc_trim(0);
 #endif
     return true;
 }
@@ -677,7 +685,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     w->now_ms - w->tmpl_built_ms >= 1000) {
                     Http1Builder tb(w->tmpl_prefix, sizeof(w->tmpl_prefix));
                     tb.write_raw("HTTP/1.1 200 OK\r\n", 17);
-                    tb.write_raw(DateCache::header_line());
+                    if (cfg_.send_date_header) tb.write_raw(DateCache::header_line());
                     tb.write_raw("Content-Type: ", 14);
                     tb.write_raw(resp.content_type);
                     tb.write_raw("\r\nContent-Length: ", 18);
@@ -735,7 +743,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             auto wire = builder.build_response(
                 resp.status_code, resp.content_type, body,
                 req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size(),
-                resp.content_length_override);
+                resp.content_length_override, cfg_.send_date_header);
             cork_pos += wire.size();
         } else {
             if (cork_pos > 0) {
@@ -747,7 +755,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             auto wire = builder.build_response(
                 resp.status_code, resp.content_type, body,
                 req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size(),
-                resp.content_length_override);
+                resp.content_length_override, cfg_.send_date_header);
             if (!wire.empty()) write_or_queue(conn, wire.data(), wire.size());
         }
 
