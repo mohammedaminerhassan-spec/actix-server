@@ -266,7 +266,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
 }
 
 ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& out,
-                                        std::size_t& consumed) noexcept {
+                                        std::size_t& consumed, bool head_only) noexcept {
     consumed = 0;
     out.reset();
 
@@ -354,6 +354,11 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
         }
 
         p = nl + 2;
+    }
+
+    if (head_only) {
+        consumed = header_block_len;
+        return ParseResult::Complete;
     }
 
     if (out.chunked) {

@@ -39,91 +39,101 @@ ParsedUrl HttpClient::parse_url(std::string_view url) noexcept {
 }
 
 void HttpClient::disconnect() noexcept {
-    if (tls_session_) {
-        tls_session_->shutdown();
-        flush_tls_out();
-        tls_session_.reset();
+    std::vector<std::unique_ptr<Conn>> idle;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        idle = std::move(idle_);
+        idle_.clear();
     }
-    sock_.close();
-    using_tls_ = false;
-    connected_host_.clear();
-    connected_port_ = 0;
-    recv_buf_.clear();
+    for (auto& c : idle) {
+        if (c) close_conn(*c);
+    }
 }
 
-bool HttpClient::flush_tls_out() noexcept {
-    if (!tls_session_) return true;
+bool HttpClient::flush_tls_out(Conn& c) noexcept {
+    if (!c.tls) return true;
     std::uint8_t buf[16384];
     for (;;) {
-        const std::size_t n = tls_session_->drain_encrypted(buf, sizeof(buf));
+        const std::size_t n = c.tls->drain_encrypted(buf, sizeof(buf));
         if (n == 0) break;
         std::size_t off = 0;
         while (off < n) {
             std::size_t s = 0;
-            if (sock_.send_some(buf + off, n - off, s) != IoResult::Ok) return false;
+            if (c.sock.send_some(buf + off, n - off, s) != IoResult::Ok) return false;
             off += s;
         }
     }
     return true;
 }
 
-bool HttpClient::ensure_connected(std::string_view host, std::uint16_t port, bool use_tls) noexcept {
-    if (sock_.valid() && connected_host_ == host && connected_port_ == port && using_tls_ == use_tls) {
-        return true;
-    }
-    disconnect();
+bool HttpClient::open_conn(Conn& c, std::string_view host, std::uint16_t port, bool use_tls) noexcept {
     net_init();
-    sock_ = TcpSocket::connect_tcp(host, port, timeout_ms_, false);
-    if (!sock_.valid()) return false;
+    if (use_tls) {
+        // One shared SSL_CTX for all pooled TLS sessions; guard its lazy
+        // init (SSL_CTX creation) against concurrent first use.
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (!tls_ctx_.valid() && !tls_ctx_.init_client(verify_tls_, false)) return false;
+    }
+    c.sock = TcpSocket::connect_tcp(host, port, timeout_ms_, false);
+    if (!c.sock.valid()) return false;
+    c.sock.set_recv_timeout_ms(timeout_ms_);
+    c.sock.set_send_timeout_ms(timeout_ms_);
+    c.host    = std::string(host);
+    c.port    = port;
+    c.use_tls = use_tls;
 
     if (use_tls) {
-        if (!tls_ctx_.valid()) {
-            if (!tls_ctx_.init_client(verify_tls_, false)) {
-                disconnect();
-                return false;
-            }
-        }
-        tls_session_ = std::make_unique<TlsSession>(tls_ctx_, host);
-        if (!tls_session_->valid()) {
-            disconnect();
+        c.tls = std::make_unique<TlsSession>(tls_ctx_, host);
+        if (!c.tls->valid()) {
+            close_conn(c);
             return false;
         }
         std::uint8_t tmp[16384];
         for (;;) {
-            TlsStatus st = tls_session_->do_handshake();
-            if (!flush_tls_out()) {
-                disconnect();
+            TlsStatus st = c.tls->do_handshake();
+            if (!flush_tls_out(c)) {
+                close_conn(c);
                 return false;
             }
             if (st == TlsStatus::Ok) break;
             if (st == TlsStatus::WantRead) {
                 std::size_t nr = 0;
-                if (sock_.recv_some(tmp, sizeof(tmp), nr) != IoResult::Ok) {
-                    disconnect();
+                if (c.sock.recv_some(tmp, sizeof(tmp), nr) != IoResult::Ok) {
+                    close_conn(c);
                     return false;
                 }
-                tls_session_->feed_encrypted(tmp, nr);
+                c.tls->feed_encrypted(tmp, nr);
             } else if (st == TlsStatus::WantWrite) {
                 continue;
             } else {
-                disconnect();
+                close_conn(c);
                 return false;
             }
         }
     }
-
-    using_tls_ = use_tls;
-    connected_host_ = std::string(host);
-    connected_port_ = port;
     return true;
 }
 
-bool HttpClient::send_bytes(const std::uint8_t* data, std::size_t len) noexcept {
-    if (!using_tls_) {
+void HttpClient::close_conn(Conn& c) noexcept {
+    if (c.tls) {
+        c.tls->shutdown();
+        flush_tls_out(c);
+        c.tls.reset();
+    }
+    c.sock.close();
+    c.use_tls = false;
+    c.host.clear();
+    c.port = 0;
+    c.recv_buf.clear();
+    if (c.recv_buf.capacity() > 65536) c.recv_buf.shrink_to_fit();
+}
+
+bool HttpClient::send_bytes(Conn& c, const std::uint8_t* data, std::size_t len) noexcept {
+    if (!c.use_tls) {
         std::size_t sent_total = 0;
         while (sent_total < len) {
             std::size_t n = 0;
-            if (sock_.send_some(data + sent_total, len - sent_total, n) != IoResult::Ok) return false;
+            if (c.sock.send_some(data + sent_total, len - sent_total, n) != IoResult::Ok) return false;
             sent_total += n;
         }
         return true;
@@ -132,8 +142,8 @@ bool HttpClient::send_bytes(const std::uint8_t* data, std::size_t len) noexcept 
     std::size_t off = 0;
     while (off < len) {
         std::size_t nw = 0;
-        TlsStatus st = tls_session_->write(data + off, len - off, nw);
-        if (!flush_tls_out()) return false;
+        TlsStatus st = c.tls->write(data + off, len - off, nw);
+        if (!flush_tls_out(c)) return false;
         if (st == TlsStatus::Ok) {
             off += nw;
         } else if (st == TlsStatus::WantWrite) {
@@ -145,42 +155,72 @@ bool HttpClient::send_bytes(const std::uint8_t* data, std::size_t len) noexcept 
     return true;
 }
 
-IoResult HttpClient::recv_bytes(std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept {
+IoResult HttpClient::recv_bytes(Conn& c, std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept {
     out_read = 0;
-    if (!using_tls_) {
-        return sock_.recv_some(dst, cap, out_read);
+    if (!c.use_tls) {
+        return c.sock.recv_some(dst, cap, out_read);
     }
 
     std::uint8_t enc_tmp[16384];
     for (;;) {
-        TlsStatus st = tls_session_->read(dst, cap, out_read);
+        TlsStatus st = c.tls->read(dst, cap, out_read);
         if (st == TlsStatus::Ok) return IoResult::Ok;
         if (st == TlsStatus::Closed) return IoResult::Eof;
         if (st == TlsStatus::WantRead) {
             std::size_t nr = 0;
-            IoResult r = sock_.recv_some(enc_tmp, sizeof(enc_tmp), nr);
+            IoResult r = c.sock.recv_some(enc_tmp, sizeof(enc_tmp), nr);
             if (r != IoResult::Ok) return r;
-            tls_session_->feed_encrypted(enc_tmp, nr);
+            c.tls->feed_encrypted(enc_tmp, nr);
             continue;
         }
         if (st == TlsStatus::WantWrite) {
-            if (!flush_tls_out()) return IoResult::Error;
+            if (!flush_tls_out(c)) return IoResult::Error;
             continue;
         }
         return IoResult::Error;
     }
 }
 
-ClientResponse HttpClient::request(HttpMethod method,
-                                   std::string_view host,
-                                   std::uint16_t port,
-                                   std::string_view path,
-                                   std::string_view body,
-                                   std::string_view content_type,
-                                   bool keep_alive,
-                                   bool use_tls) noexcept {
-    ClientResponse resp;
-    if (!ensure_connected(host, port, use_tls)) return resp;
+std::unique_ptr<HttpClient::Conn> HttpClient::acquire_conn(std::string_view host, std::uint16_t port,
+                                                           bool use_tls, bool& was_pooled) noexcept {
+    was_pooled = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        for (std::size_t i = idle_.size(); i-- > 0;) {
+            Conn& c = *idle_[i];
+            if (c.use_tls == use_tls && c.port == port && c.host == host && c.sock.valid()) {
+                std::unique_ptr<Conn> out = std::move(idle_[i]);
+                idle_[i] = std::move(idle_.back());
+                idle_.pop_back();
+                was_pooled = true;
+                return out;
+            }
+        }
+    }
+    auto c = std::make_unique<Conn>();
+    if (!open_conn(*c, host, port, use_tls)) return nullptr;
+    return c;
+}
+
+void HttpClient::release_conn(std::unique_ptr<Conn> c) noexcept {
+    if (!c) return;
+    bool pooled = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (idle_.size() < kMaxIdleConns) {
+            idle_.push_back(std::move(c));
+            pooled = true;
+        }
+    }
+    if (!pooled) close_conn(*c);
+}
+
+HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::string_view host, std::uint16_t port,
+                                            std::string_view path, std::string_view body,
+                                            std::string_view content_type, bool keep_alive, bool use_tls,
+                                            const Header* extra, std::size_t extra_count) noexcept {
+    Attempt att;
+    ClientResponse& resp = att.resp;
 
     std::string host_hdr(host);
     if ((!use_tls && port != 80) || (use_tls && port != 443)) {
@@ -188,7 +228,7 @@ ClientResponse HttpClient::request(HttpMethod method,
         host_hdr.append(std::to_string(port));
     }
 
-    const std::size_t est = body.size() + path.size() + host_hdr.size() + 256;
+    const std::size_t est = body.size() + path.size() + host_hdr.size() + 256 + extra_count * 64;
     char stack_buf[4096];
     std::string heap_buf;
     char* req_ptr = stack_buf;
@@ -200,41 +240,44 @@ ClientResponse HttpClient::request(HttpMethod method,
     }
 
     Http1Builder builder(req_ptr, req_cap);
-    std::string_view wire = builder.build_request(method, path, host_hdr, body, content_type, keep_alive);
-    if (wire.empty()) return resp;
+    std::string_view wire = builder.build_request(method, path, host_hdr, body, content_type, keep_alive,
+                                                  extra, extra_count);
+    if (wire.empty()) return att;
 
-    if (!send_bytes(reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size())) {
-        disconnect();
-        return resp;
-    }
+    if (!send_bytes(c, reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size())) return att;
 
-    recv_buf_.clear();
+    c.recv_buf.clear();
+    std::string decoded;
     std::uint8_t tmp[16384];
     for (;;) {
         std::size_t nread = 0;
-        IoResult r = recv_bytes(tmp, sizeof(tmp), nread);
+        IoResult r = recv_bytes(c, tmp, sizeof(tmp), nread);
         if (r == IoResult::Ok) {
-            recv_buf_.append(reinterpret_cast<const char*>(tmp), nread);
+            c.recv_buf.append(reinterpret_cast<const char*>(tmp), nread);
+            att.got_any_bytes = true;
         } else if (r == IoResult::Eof) {
             break;
         } else {
-            disconnect();
-            return resp;
+            return att;
         }
 
         HttpResponseView view;
         std::size_t consumed = 0;
-        ParseResult pr = Http1Parser::parse_response(recv_buf_, view, consumed);
+        ParseResult pr = Http1Parser::parse_response(c.recv_buf, view, consumed,
+                                                     method == HttpMethod::HEAD);
         if (pr == ParseResult::Complete) {
-            resp.ok = true;
-            resp.status_code = view.status_code;
+            resp.ok           = true;
+            resp.status_code  = view.status_code;
             resp.content_type = std::string(view.get_header("Content-Type"));
+            resp.location     = std::string(view.get_header("Location"));
             // Raw header block (status line + headers, through the blank line).
-            if (const std::size_t he = recv_buf_.find("\r\n\r\n"); he != std::string::npos) {
-                resp.raw_headers = recv_buf_.substr(0, he + 4);
+            if (const std::size_t he = c.recv_buf.find("\r\n\r\n"); he != std::string::npos) {
+                resp.raw_headers = c.recv_buf.substr(0, he + 4);
             }
-            if (view.chunked) {
-                std::string decoded(view.body.size(), '\0');
+            if (method == HttpMethod::HEAD) {
+                // body stays empty; Content-Length in raw_headers carries the size.
+            } else if (view.chunked) {
+                decoded.resize(view.body.size());
                 std::size_t dlen = 0, dcons = 0;
                 const ParseResult cr = Http1Parser::decode_chunked(view.body, decoded.data(), decoded.size(), dlen, dcons);
                 if (cr == ParseResult::Complete) {
@@ -243,25 +286,116 @@ ClientResponse HttpClient::request(HttpMethod method,
                 } else if (cr == ParseResult::Incomplete) {
                     continue;
                 } else {
-                    disconnect();
-                    return resp;
+                    return att; // headers were valid (ok=true), body undecodable
                 }
             } else {
                 resp.body = std::string(view.body);
             }
-            if (!keep_alive || !view.keep_alive) {
-                disconnect();
-            }
-            return resp;
+            att.reusable = keep_alive && view.keep_alive;
+            return att;
         }
-        if (pr == ParseResult::Error) {
-            disconnect();
-            return resp;
-        }
+        if (pr == ParseResult::Error) return att;
     }
+    return att;
+}
 
-    disconnect();
-    return resp;
+ClientResponse HttpClient::request(HttpMethod method,
+                                   std::string_view host,
+                                   std::uint16_t port,
+                                   std::string_view path,
+                                   std::string_view body,
+                                   std::string_view content_type,
+                                   bool keep_alive,
+                                   bool use_tls,
+                                   const Header* extra,
+                                   std::size_t extra_count) noexcept {
+    std::string cur_host(host);
+    std::string cur_path(path);
+    std::string cur_body(body);
+    std::string cur_ct(content_type);
+    std::uint16_t cur_port = port;
+    bool cur_tls = use_tls;
+    HttpMethod cur_method = method;
+    const Header* cur_extra = extra;
+    std::size_t cur_extra_count = extra_count;
+
+    bool stale_retried = false;
+    int redirects = 0;
+    for (;;) {
+        bool was_pooled = false;
+        std::unique_ptr<Conn> conn = acquire_conn(cur_host, cur_port, cur_tls, was_pooled);
+        if (!conn) return {};
+
+        Attempt att = try_request(*conn, cur_method, cur_host, cur_port, cur_path, cur_body, cur_ct,
+                                  keep_alive, cur_tls, cur_extra, cur_extra_count);
+        if (!att.resp.ok) {
+            close_conn(*conn);
+            const bool idempotent = cur_method == HttpMethod::GET || cur_method == HttpMethod::HEAD ||
+                                    cur_method == HttpMethod::PUT || cur_method == HttpMethod::DELETE_ ||
+                                    cur_method == HttpMethod::OPTIONS;
+            if (was_pooled && !stale_retried && idempotent && !att.got_any_bytes) {
+                stale_retried = true; // peer closed an idle pooled conn: retry fresh
+                continue;
+            }
+            return att.resp;
+        }
+
+        if (att.reusable) {
+            release_conn(std::move(conn));
+        } else {
+            close_conn(*conn);
+        }
+
+        ClientResponse resp = std::move(att.resp);
+        if (!follow_redirects_.load(std::memory_order_relaxed)) return resp;
+        const int code = resp.status_code;
+        const bool is_redirect = code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+        if (!is_redirect || resp.location.empty() || redirects >= 5) return resp;
+
+        std::string loc = resp.location;
+        if (const std::size_t hash = loc.find('#'); hash != std::string::npos) loc.resize(hash);
+
+        std::string next_host = cur_host;
+        std::uint16_t next_port = cur_port;
+        bool next_tls = cur_tls;
+        std::string next_path;
+        if (loc.starts_with("http://") || loc.starts_with("https://")) {
+            ParsedUrl u = parse_url(loc);
+            if (!u.valid) return resp;
+            next_host = u.host;
+            next_port = u.port;
+            next_tls  = u.tls;
+            next_path = u.path;
+        } else if (!loc.empty() && loc[0] == '/') {
+            next_path = loc;
+        } else if (!loc.empty()) {
+            const std::size_t slash = cur_path.rfind('/');
+            next_path = (slash == std::string::npos ? std::string("/") : cur_path.substr(0, slash + 1)) + loc;
+        } else {
+            return resp;
+        }
+
+        // Method rewriting (RFC 9110 §15.4): 303 always GET (except HEAD);
+        // 301/302 turn POST into GET; 307/308 preserve method and body.
+        if (code == 303 && cur_method != HttpMethod::HEAD) {
+            cur_method = HttpMethod::GET;
+            cur_body.clear();
+            cur_ct.clear();
+        } else if ((code == 301 || code == 302) && cur_method == HttpMethod::POST) {
+            cur_method = HttpMethod::GET;
+            cur_body.clear();
+            cur_ct.clear();
+        }
+        if (next_host != cur_host) {
+            cur_extra = nullptr; // don't leak custom headers to another host
+            cur_extra_count = 0;
+        }
+        cur_host = std::move(next_host);
+        cur_port = next_port;
+        cur_tls  = next_tls;
+        cur_path = std::move(next_path);
+        ++redirects;
+    }
 }
 
 ClientResponse HttpClient::get(std::string_view url) noexcept {
@@ -275,6 +409,25 @@ ClientResponse HttpClient::post(std::string_view url, std::string_view body,
     ParsedUrl u = parse_url(url);
     if (!u.valid) return {};
     return request(HttpMethod::POST, u.host, u.port, u.path, body, content_type, true, u.tls);
+}
+
+ClientResponse HttpClient::put(std::string_view url, std::string_view body,
+                               std::string_view content_type) noexcept {
+    ParsedUrl u = parse_url(url);
+    if (!u.valid) return {};
+    return request(HttpMethod::PUT, u.host, u.port, u.path, body, content_type, true, u.tls);
+}
+
+ClientResponse HttpClient::head(std::string_view url) noexcept {
+    ParsedUrl u = parse_url(url);
+    if (!u.valid) return {};
+    return request(HttpMethod::HEAD, u.host, u.port, u.path, {}, {}, true, u.tls);
+}
+
+ClientResponse HttpClient::del(std::string_view url) noexcept {
+    ParsedUrl u = parse_url(url);
+    if (!u.valid) return {};
+    return request(HttpMethod::DELETE_, u.host, u.port, u.path, {}, {}, true, u.tls);
 }
 
 } // namespace chttp

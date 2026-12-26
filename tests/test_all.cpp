@@ -363,6 +363,112 @@ static void test_server_and_client_loopback() {
     server.stop();
 }
 
+static void test_http_client_features() {
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.max_conns = 64;
+
+    HttpServer server(cfg);
+    server.router().get("/target", [](const HttpRequest&, Response& res) { res.text("target-ok"); });
+    server.router().get("/head-target", [](const HttpRequest&, Response& res) { res.text("hello-head"); });
+    server.router().add(HttpMethod::HEAD, "/head-target", [](const HttpRequest&, Response& res) { res.text("hello-head"); });
+    server.router().get("/redir302", [](const HttpRequest&, Response& res) {
+        res.text("", 302);
+        res.extra_headers.push_back(Header{"Location", "/target"});
+    });
+    server.router().post("/redir307", [](const HttpRequest&, Response& res) {
+        res.text("", 307);
+        res.extra_headers.push_back(Header{"Location", "/echo307"});
+    });
+    server.router().post("/echo307", [](const HttpRequest& req, Response& res) { res.text(req.body); });
+    server.router().get("/hdr", [](const HttpRequest& req, Response& res) {
+        if (req.get_header("X-Test") == "v1") res.text("hdr-ok");
+        else res.text("hdr-missing", 400);
+    });
+    CHECK(server.bind());
+    const std::uint16_t port = server.bound_port();
+    CHECK(port > 0);
+    CHECK(server.start_async());
+    const std::string urlbase = "http://127.0.0.1:" + std::to_string(port);
+
+    // Redirects off: raw 302 + Location surfaced.
+    {
+        HttpClient plain(3000);
+        auto r = plain.get(urlbase + "/redir302");
+        CHECK(r.ok && r.status_code == 302 && r.location == "/target");
+    }
+    // Redirects on: GET follows to /target; POST 307 preserves method+body.
+    {
+        HttpClient follow(3000, true, true);
+        auto r = follow.get(urlbase + "/redir302");
+        CHECK(r.ok && r.status_code == 200 && r.body == "target-ok");
+        auto p = follow.post(urlbase + "/redir307", "keep-me", "text/plain");
+        CHECK(p.ok && p.status_code == 200 && p.body == "keep-me");
+    }
+    // Custom request headers via request() extras.
+    {
+        HttpClient client(3000);
+        Header hdr{"X-Test", "v1"};
+        auto r = client.request(HttpMethod::GET, "127.0.0.1", port, "/hdr", {}, {}, true, false, &hdr, 1);
+        CHECK(r.ok && r.status_code == 200 && r.body == "hdr-ok");
+        auto r2 = client.get(urlbase + "/hdr");
+        CHECK(r2.ok && r2.status_code == 400);
+    }
+    // HEAD: empty body, Content-Length carried, and the pooled connection
+    // stays in sync for the next request (no desync from suppressed body).
+    {
+        HttpClient client(3000);
+        auto h = client.head(urlbase + "/head-target");
+        CHECK(h.ok && h.status_code == 200 && h.body.empty());
+        CHECK(h.raw_headers.find("Content-Length: 10") != std::string::npos);
+        auto g = client.get(urlbase + "/target");
+        CHECK(g.ok && g.status_code == 200 && g.body == "target-ok");
+    }
+    // Shared client across threads: connection pool must be race-free.
+    {
+        HttpClient shared(5000);
+        std::atomic<int> oks{0};
+        std::vector<std::thread> pool;
+        for (int t = 0; t < 4; ++t) {
+            pool.emplace_back([&] {
+                for (int i = 0; i < 20; ++i) {
+                    auto r = shared.get(urlbase + "/target");
+                    if (r.ok && r.status_code == 200 && r.body == "target-ok") ++oks;
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+        CHECK(oks.load() == 80);
+        CHECK(shared.pooled_connections() >= 1);
+    }
+    server.stop();
+
+    // Stale pooled connection: server closes idle conns after 80 ms; the
+    // next GET must transparently retry on a fresh connection.
+    {
+        ServerConfig cfg2;
+        cfg2.host = "127.0.0.1";
+        cfg2.port = 0;
+        cfg2.max_conns = 32;
+        cfg2.idle_timeout_ms = 80;
+        HttpServer server2(cfg2);
+        server2.router().get("/alive", [](const HttpRequest&, Response& res) { res.text("alive"); });
+        CHECK(server2.bind());
+        const std::uint16_t port2 = server2.bound_port();
+        CHECK(server2.start_async());
+        HttpClient client(3000);
+        const std::string base2 = "http://127.0.0.1:" + std::to_string(port2);
+        auto a = client.get(base2 + "/alive");
+        CHECK(a.ok && a.body == "alive");
+        CHECK(client.pooled_connections() == 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        auto b = client.get(base2 + "/alive");
+        CHECK(b.ok && b.status_code == 200 && b.body == "alive");
+        server2.stop();
+    }
+}
+
 static void test_static_files_and_middleware() {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -576,6 +682,7 @@ int main() {
     test_json();
     test_timer_wheel();
     test_server_and_client_loopback();
+    test_http_client_features();
     test_static_files_and_middleware();
 
     if (g_failures == 0) {

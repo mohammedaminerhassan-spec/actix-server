@@ -68,6 +68,9 @@ public:
     bool set_reuse_port(bool enable = true) noexcept;
     bool set_recv_buf(int bytes) noexcept;
     bool set_send_buf(int bytes) noexcept;
+    // SO_RCVTIMEO/SO_SNDTIMEO (0 = infinite). Blocking sockets only.
+    bool set_recv_timeout_ms(std::uint32_t ms) noexcept;
+    bool set_send_timeout_ms(std::uint32_t ms) noexcept;
 
     // Server bind + listen
     static TcpSocket listen_tcp(std::string_view host, std::uint16_t port, int backlog = 4096,

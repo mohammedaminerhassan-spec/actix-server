@@ -28,9 +28,11 @@ public:
     [[nodiscard]] static ParseResult parse_request(std::string_view buf, HttpRequest& out,
                                                    std::size_t& consumed) noexcept;
 
-    // Parse HTTP/1.x response headers + optional body.
+    // Parse HTTP/1.x response headers + optional body. With head_only=true
+    // (HEAD responses), completes right after the header block: Content-Length
+    // describes a body that is never sent.
     [[nodiscard]] static ParseResult parse_response(std::string_view buf, HttpResponseView& out,
-                                                    std::size_t& consumed) noexcept;
+                                                    std::size_t& consumed, bool head_only = false) noexcept;
 
     // Decode HTTP/1.1 chunked transfer-encoding payload into `dst`.
     [[nodiscard]] static ParseResult decode_chunked(std::string_view src, char* dst, std::size_t dst_cap,

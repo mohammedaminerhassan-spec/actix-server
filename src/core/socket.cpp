@@ -23,6 +23,7 @@
   #include <netinet/tcp.h>
   #include <poll.h>
   #include <sys/socket.h>
+  #include <sys/time.h>
   #include <sys/types.h>
   #include <unistd.h>
   static constexpr int kSockErrWouldBlock = EAGAIN;
@@ -121,6 +122,32 @@ bool TcpSocket::set_recv_buf(int bytes) noexcept {
                         reinterpret_cast<const char*>(&bytes), sizeof(bytes)) == 0;
 #else
     return ::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)) == 0;
+#endif
+}
+
+bool TcpSocket::set_recv_timeout_ms(std::uint32_t ms) noexcept {
+    if (!valid()) return false;
+#if defined(CHTTP_PLATFORM_WINDOWS)
+    return ::setsockopt(static_cast<SOCKET>(fd_), SOL_SOCKET, SO_RCVTIMEO,
+                        reinterpret_cast<const char*>(&ms), sizeof(ms)) == 0;
+#else
+    struct timeval tv{};
+    tv.tv_sec = static_cast<time_t>(ms / 1000);
+    tv.tv_usec = static_cast<suseconds_t>(ms % 1000) * 1000;
+    return ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
+#endif
+}
+
+bool TcpSocket::set_send_timeout_ms(std::uint32_t ms) noexcept {
+    if (!valid()) return false;
+#if defined(CHTTP_PLATFORM_WINDOWS)
+    return ::setsockopt(static_cast<SOCKET>(fd_), SOL_SOCKET, SO_SNDTIMEO,
+                        reinterpret_cast<const char*>(&ms), sizeof(ms)) == 0;
+#else
+    struct timeval tv{};
+    tv.tv_sec = static_cast<time_t>(ms / 1000);
+    tv.tv_usec = static_cast<suseconds_t>(ms % 1000) * 1000;
+    return ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
 #endif
 }
 

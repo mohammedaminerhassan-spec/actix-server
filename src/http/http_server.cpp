@@ -462,6 +462,10 @@ void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexce
                                     HttpRequest rcopy = req;
                                     rcopy.params = params;
                                     router_.dispatch(entry, rcopy, resp);
+                                    if (req.method == HttpMethod::HEAD) {
+                                        resp.body_owned.clear();
+                                        resp.body_view = {};
+                                    }
                                     ++w->total_requests;
                                 });
                                 conn->h2->start();
@@ -669,7 +673,14 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         // Middleware chain + handler (raw pointer fast path) or 404.
         router_.dispatch(entry, req, resp);
 
-        const std::string_view body = resp.body();
+        // HEAD: Content-Length announces the would-be body size, no body sent.
+        const bool head_request = req.method == HttpMethod::HEAD;
+        const std::string_view full_body = resp.body();
+        const std::string_view body = head_request ? std::string_view{} : full_body;
+        const std::optional<std::size_t> cl_override =
+            resp.content_length_override.has_value()
+                ? resp.content_length_override
+                : (head_request ? std::optional<std::size_t>(full_body.size()) : std::nullopt);
         bool built_fast = false;
 
         // Template fast path: 200 + known content-type + no extra headers.
@@ -677,7 +688,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         // rebuilt at most once per second; per request it is one prefix
         // memcpy + digit stores + small suffix/body copies into the cork.
         if (CHTTP_LIKELY(resp.status_code == 200 && resp.extra_headers.empty() &&
-                         !resp.content_length_override.has_value())) {
+                         !head_request && !cl_override.has_value())) {
             const int kind = ct_eq(resp.content_type, "text/plain; charset=utf-8") ? 0
                            : ct_eq(resp.content_type, "application/json")        ? 1 : -1;
             if (kind >= 0) {
@@ -743,7 +754,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             auto wire = builder.build_response(
                 resp.status_code, resp.content_type, body,
                 req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size(),
-                resp.content_length_override, cfg_.send_date_header);
+                cl_override, cfg_.send_date_header);
             cork_pos += wire.size();
         } else {
             if (cork_pos > 0) {
@@ -755,7 +766,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             auto wire = builder.build_response(
                 resp.status_code, resp.content_type, body,
                 req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size(),
-                resp.content_length_override, cfg_.send_date_header);
+                cl_override, cfg_.send_date_header);
             if (!wire.empty()) write_or_queue(conn, wire.data(), wire.size());
         }
 
