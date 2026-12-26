@@ -50,6 +50,7 @@ public:
 
     [[nodiscard]] TimerWheel& timers() noexcept { return timers_; }
     [[nodiscard]] std::size_t active_fds() const noexcept { return entries_.size(); }
+    void set_spin_iters(int n) noexcept { spin_iters_ = n < 0 ? 0 : n; }
 
 private:
     struct FdEntry {
@@ -63,6 +64,7 @@ private:
     [[maybe_unused]] std::size_t max_fds_; // used by the Windows WSAPoll path only
     TimerWheel           timers_;
     std::vector<FdEntry> entries_;
+    [[maybe_unused]] int  spin_iters_ = 8; // Linux spin-before-block budget
     [[maybe_unused]] bool had_events_ = false; // arms the Linux spin-before-block window
 
 #if defined(CHTTP_PLATFORM_LINUX)

@@ -11,8 +11,20 @@ namespace {
 
 CHTTP_FORCE_INLINE std::string_view trim_ows(std::string_view sv) noexcept {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) sv.remove_suffix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
     return sv;
+}
+
+CHTTP_FORCE_INLINE bool has_invalid_header_name_char(std::string_view name) noexcept {
+    for (char ch : name) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (CHTTP_UNLIKELY(c <= 0x20 || c >= 0x7F || ch == ':')) return true;
+    }
+    return false;
+}
+
+CHTTP_FORCE_INLINE bool has_bare_cr(std::string_view sv) noexcept {
+    return simd::find_byte(sv.data(), sv.size(), '\r') != nullptr;
 }
 
 CHTTP_FORCE_INLINE const char* find_cr_fast(const char* p, const char* end) noexcept {
@@ -46,6 +58,12 @@ CHTTP_FORCE_INLINE bool header_has_token_icase(std::string_view val, std::string
         val.remove_prefix(static_cast<std::size_t>(comma - val.data()) + 1);
     }
     return false;
+}
+
+CHTTP_FORCE_INLINE bool is_chunked_encoding(std::string_view val) noexcept {
+    // Reject ambiguous/stacked encodings (RFC 9112 smuggling guard):
+    // accept only a single "chunked" transfer coding.
+    return simd::eq_icase_lower_lit(trim_ows(val), "chunked");
 }
 
 CHTTP_FORCE_INLINE bool parse_size_hex(std::string_view sv, std::size_t& out) noexcept {
@@ -97,11 +115,14 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
             if (cr_pos + 1 < len && data[cr_pos + 1] == '\n' && std::popcount(sp_before) >= 2) {
                 const std::size_t sp1_pos = static_cast<std::size_t>(std::countr_zero(sp_before));
                 const unsigned sp_rest = sp_before & (sp_before - 1u);
-                const std::size_t sp2_pos = sp1_pos + 1 + static_cast<std::size_t>(std::countr_zero(sp_rest));
+                // countr_zero(sp_rest) is already the absolute bit offset from `data`.
+                const std::size_t sp2_pos = static_cast<std::size_t>(std::countr_zero(sp_rest));
                 const std::size_t target_len = sp2_pos - sp1_pos - 1;
                 const std::size_t ver_off = sp2_pos + 1;
                 const std::size_t ver_len = cr_pos - ver_off;
-                const HttpMethod m = parse_method({data, sp1_pos});
+                const HttpMethod m = (sp1_pos == 3 && data[0] == 'G' && data[1] == 'E' && data[2] == 'T')
+                                         ? HttpMethod::GET
+                                         : parse_method({data, sp1_pos});
                 const bool is11 = ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.1", 8) == 0;
                 const bool is10 = ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.0", 8) == 0;
                 if (m != HttpMethod::UNKNOWN && target_len > 0 && target_len <= kMaxUriLength && (is11 || is10)) {
@@ -175,6 +196,8 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
     // 2. Parse headers line-by-line until empty CRLF line (single pass!)
     std::size_t header_block_len = 0;
     bool has_content_length = false;
+    bool has_transfer_encoding = false;
+    bool has_host = false;
     for (;;) {
         if (CHTTP_UNLIKELY(p >= end)) return ParseResult::Incomplete;
 
@@ -185,6 +208,9 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
             header_block_len = static_cast<std::size_t>((p + 2) - data);
             break;
         }
+
+        // Reject obs-fold (leading SP/HTAB) per RFC 9112 §5.2
+        if (CHTTP_UNLIKELY(p[0] == ' ' || p[0] == '\t')) return ParseResult::Error;
 
         const char* nl = find_cr_fast(p, end);
         if (CHTTP_UNLIKELY(!nl)) {
@@ -197,28 +223,36 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
         if (CHTTP_UNLIKELY(!colon)) return ParseResult::Error;
 
         const std::string_view name(p, static_cast<std::size_t>(colon - p));
-        if (CHTTP_UNLIKELY(name.empty())) return ParseResult::Error;
-        const std::string_view value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
+        if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
+        const std::string_view raw_val(colon + 1, static_cast<std::size_t>(nl - (colon + 1)));
+        if (CHTTP_UNLIKELY(has_bare_cr(raw_val))) return ParseResult::Error;
+        const std::string_view value = trim_ows(raw_val);
 
         if (CHTTP_UNLIKELY(!out.headers.push_back(Header{name, value}))) {
             return ParseResult::Error; // Reject header flood (> kMaxHeaders)
         }
 
-        // Switch on header name length (1-cycle dispatch!)
+        // Switch on header name length (branch-minimal lowercase literal compare!)
         switch (name.size()) {
+            case 4:
+                if (simd::eq_icase_lower_lit(name, "host")) {
+                    has_host = true;
+                }
+                break;
             case 7:
-                if (simd::eq_icase(name, "Upgrade") && simd::eq_icase(value, "websocket")) {
+                if (simd::eq_icase_lower_lit(name, "upgrade") &&
+                    simd::eq_icase_lower_lit(value, "websocket")) {
                     out.is_websocket = true;
                 }
                 break;
             case 10:
-                if (simd::eq_icase(name, "Connection")) {
+                if (simd::eq_icase_lower_lit(name, "connection")) {
                     if (header_has_token_icase(value, "close")) out.keep_alive = false;
                     else if (header_has_token_icase(value, "keep-alive")) out.keep_alive = true;
                 }
                 break;
             case 14:
-                if (simd::eq_icase(name, "Content-Length")) {
+                if (simd::eq_icase_lower_lit(name, "content-length")) {
                     std::size_t cl = 0;
                     if (CHTTP_UNLIKELY(!parse_size_dec(value, cl))) return ParseResult::Error;
                     if (CHTTP_UNLIKELY(has_content_length && cl != out.content_length)) {
@@ -229,7 +263,11 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
                 }
                 break;
             case 17:
-                if (simd::eq_icase(name, "Transfer-Encoding") && header_has_token_icase(value, "chunked")) {
+                if (simd::eq_icase_lower_lit(name, "transfer-encoding")) {
+                    if (CHTTP_UNLIKELY(has_transfer_encoding || !is_chunked_encoding(value))) {
+                        return ParseResult::Error; // Reject duplicate or non-chunked TE
+                    }
+                    has_transfer_encoding = true;
                     out.chunked = true;
                 }
                 break;
@@ -240,12 +278,17 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
         p = nl + 2;
     }
 
-    // Reject conflicting Content-Length + Transfer-Encoding (RFC 9112 smuggling guard)
-    if (CHTTP_UNLIKELY(out.chunked && has_content_length)) {
+    // RFC 9112 §3.2: HTTP/1.1 requests MUST include Host
+    if (CHTTP_UNLIKELY(out.minor_version == 1 && !has_host)) {
         return ParseResult::Error;
     }
 
-    // 3. Extract body
+    // Reject ANY Content-Length + Transfer-Encoding combination (RFC 9112 §6.3)
+    if (CHTTP_UNLIKELY(has_transfer_encoding && has_content_length)) {
+        return ParseResult::Error;
+    }
+
+    // 3. Extract body (overflow-safe subtraction check)
     if (CHTTP_UNLIKELY(out.chunked)) {
         out.body = buf.substr(header_block_len);
         consumed = header_block_len;
@@ -253,7 +296,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
     }
 
     if (CHTTP_UNLIKELY(out.content_length > 0)) {
-        if (len < header_block_len + out.content_length) {
+        if (len - header_block_len < out.content_length) {
             return ParseResult::Incomplete;
         }
         out.body = buf.substr(header_block_len, out.content_length);
@@ -306,6 +349,8 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
 
     const char* p = line_end + 2;
     std::size_t header_block_len = 0;
+    bool has_content_length = false;
+    bool has_transfer_encoding = false;
     for (;;) {
         if (CHTTP_UNLIKELY(p >= end)) return ParseResult::Incomplete;
         if (p[0] == '\r') {
@@ -314,6 +359,8 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
             header_block_len = static_cast<std::size_t>((p + 2) - data);
             break;
         }
+
+        if (CHTTP_UNLIKELY(p[0] == ' ' || p[0] == '\t')) return ParseResult::Error;
 
         const char* nl = find_cr_fast(p, end);
         if (CHTTP_UNLIKELY(!nl)) {
@@ -326,7 +373,10 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
         if (CHTTP_UNLIKELY(!colon)) return ParseResult::Error;
 
         const std::string_view name(p, static_cast<std::size_t>(colon - p));
-        const std::string_view value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
+        if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
+        const std::string_view raw_val(colon + 1, static_cast<std::size_t>(nl - (colon + 1)));
+        if (CHTTP_UNLIKELY(has_bare_cr(raw_val))) return ParseResult::Error;
+        const std::string_view value = trim_ows(raw_val);
 
         if (CHTTP_UNLIKELY(!out.headers.push_back(Header{name, value}))) {
             return ParseResult::Error;
@@ -334,19 +384,26 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
 
         switch (name.size()) {
             case 10:
-                if (simd::eq_icase(name, "Connection")) {
+                if (simd::eq_icase_lower_lit(name, "connection")) {
                     if (header_has_token_icase(value, "close")) out.keep_alive = false;
                     else if (header_has_token_icase(value, "keep-alive")) out.keep_alive = true;
                 }
                 break;
             case 14:
-                if (simd::eq_icase(name, "Content-Length")) {
-                    if (!parse_size_dec(value, out.content_length)) return ParseResult::Error;
+                if (simd::eq_icase_lower_lit(name, "content-length")) {
+                    std::size_t cl = 0;
+                    if (!parse_size_dec(value, cl)) return ParseResult::Error;
+                    if (has_content_length && cl != out.content_length) return ParseResult::Error;
+                    has_content_length = true;
+                    out.content_length = cl;
                 }
                 break;
             case 17:
-                if (simd::eq_icase(name, "Transfer-Encoding") && header_has_token_icase(value, "chunked")) {
-                    out.chunked = true;
+                if (simd::eq_icase_lower_lit(name, "transfer-encoding")) {
+                    if (has_transfer_encoding) return ParseResult::Error;
+                    has_transfer_encoding = true;
+                    if (is_chunked_encoding(value)) out.chunked = true;
+                    else return ParseResult::Error;
                 }
                 break;
             default:
@@ -356,7 +413,12 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
         p = nl + 2;
     }
 
-    if (head_only) {
+    if (CHTTP_UNLIKELY(has_transfer_encoding && has_content_length)) {
+        return ParseResult::Error;
+    }
+
+    if (head_only || out.status_code == 204 || out.status_code == 304 ||
+        (out.status_code >= 100 && out.status_code < 200)) {
         consumed = header_block_len;
         return ParseResult::Complete;
     }
@@ -368,7 +430,7 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
     }
 
     if (out.content_length > 0) {
-        if (len < header_block_len + out.content_length) {
+        if (len - header_block_len < out.content_length) {
             return ParseResult::Incomplete;
         }
         out.body = buf.substr(header_block_len, out.content_length);
@@ -399,14 +461,24 @@ ParseResult Http1Parser::decode_chunked(std::string_view src, char* dst, std::si
         pos += line_len + 2;
 
         if (chunk_size == 0) {
-            if (pos + 2 > src.size()) return ParseResult::Incomplete;
-            if (src[pos] != '\r' || src[pos + 1] != '\n') return ParseResult::Error;
-            out_consumed = pos + 2;
-            return ParseResult::Complete;
+            // Skip optional RFC 9112 trailing header fields until empty CRLF line.
+            for (;;) {
+                if (src.size() - pos < 2) return ParseResult::Incomplete;
+                if (src[pos] == '\r' && src[pos + 1] == '\n') {
+                    out_consumed = pos + 2;
+                    return ParseResult::Complete;
+                }
+                const char* tcr = simd::find_byte(src.data() + pos, src.size() - pos, '\r');
+                if (!tcr || static_cast<std::size_t>((tcr - src.data()) + 1) >= src.size() || tcr[1] != '\n') {
+                    return ParseResult::Incomplete;
+                }
+                pos = static_cast<std::size_t>(tcr - src.data()) + 2;
+            }
         }
 
-        if (pos + chunk_size + 2 > src.size()) return ParseResult::Incomplete;
-        if (out_decoded + chunk_size > dst_cap) return ParseResult::Error;
+        // Overflow-safe bounds checks.
+        if (src.size() - pos < 2 || chunk_size > src.size() - pos - 2) return ParseResult::Incomplete;
+        if (chunk_size > dst_cap - out_decoded) return ParseResult::Error;
         std::memcpy(dst + out_decoded, src.data() + pos, chunk_size);
         out_decoded += chunk_size;
         pos += chunk_size;

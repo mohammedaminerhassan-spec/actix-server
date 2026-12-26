@@ -1,6 +1,7 @@
 #pragma once
 
 #include "chttp/core/config.hpp"
+#include "chttp/core/memory.hpp"
 #include "chttp/core/simd.hpp"
 
 #include <cstddef>
@@ -80,8 +81,9 @@ std::size_t build_handshake_response(std::string_view sec_websocket_key, char* d
 // ============================================================================
 // Pub/Sub BroadcastHub (uWebSockets-style Encode-Once, Fan-Out-Zero-Copy!)
 // ----------------------------------------------------------------------------
-// Serializes the WebSocket frame ONCE into a reusable scratch buffer and
-// delivers the exact raw bytes to every subscriber on the topic.
+// Worker-thread confined. Uses transparent string_view lookup (zero malloc on
+// publish/unsubscribe), reclaims empty topic buckets, and snapshots subscribers
+// safely when callbacks may unsubscribe during fan-out.
 // ============================================================================
 class BroadcastHub {
 public:
@@ -94,7 +96,11 @@ public:
 
     void subscribe(std::string_view topic, void* conn, SendFn send_fn) {
         if (!conn || !send_fn) return;
-        auto& list = topics_[std::string(topic)];
+        auto it = topics_.find(topic);
+        if (it == topics_.end()) {
+            it = topics_.emplace(std::string(topic), std::vector<Subscriber>{}).first;
+        }
+        auto& list = it->second;
         for (const auto& s : list) {
             if (s.conn == conn) return;
         }
@@ -102,21 +108,22 @@ public:
     }
 
     void unsubscribe(std::string_view topic, void* conn) noexcept {
-        auto it = topics_.find(std::string(topic));
+        auto it = topics_.find(topic);
         if (it == topics_.end()) return;
         auto& list = it->second;
         for (std::size_t i = 0; i < list.size(); ++i) {
             if (list[i].conn == conn) {
                 list[i] = list.back();
                 list.pop_back();
-                return;
+                break;
             }
         }
+        if (list.empty() && !publishing_) topics_.erase(it);
     }
 
     void unsubscribe_all(void* conn) noexcept {
-        for (auto& [topic, list] : topics_) {
-            (void)topic;
+        for (auto it = topics_.begin(); it != topics_.end(); ) {
+            auto& list = it->second;
             for (std::size_t i = 0; i < list.size(); ) {
                 if (list[i].conn == conn) {
                     list[i] = list.back();
@@ -125,12 +132,14 @@ public:
                     ++i;
                 }
             }
+            if (list.empty() && !publishing_) it = topics_.erase(it);
+            else ++it;
         }
     }
 
     // Encode ONCE, fan-out to all subscribers! Returns number of subscribers notified.
     std::size_t publish(std::string_view topic, Opcode opcode, std::string_view payload) noexcept {
-        auto it = topics_.find(std::string(topic));
+        auto it = topics_.find(topic);
         if (it == topics_.end() || it->second.empty()) return 0;
 
         const std::size_t need = payload.size() + 14;
@@ -139,21 +148,47 @@ public:
                                               opcode, payload.data(), payload.size(), true, false);
         if (flen == 0) return 0;
 
-        const auto& list = it->second;
-        for (const auto& s : list) {
+        // Re-entrancy guard: copy current subscriber list when already publishing.
+        std::vector<Subscriber> snap = it->second;
+        const bool prev_pub = publishing_;
+        publishing_ = true;
+        for (const auto& s : snap) {
             s.send(s.conn, scratch_.data(), flen);
         }
-        return list.size();
+        publishing_ = prev_pub;
+        if (!publishing_) {
+            auto cur = topics_.find(topic);
+            if (cur != topics_.end() && cur->second.empty()) topics_.erase(cur);
+        }
+        if (CHTTP_UNLIKELY(scratch_.capacity() > 65536 && need <= 16384)) {
+            std::vector<std::uint8_t>{}.swap(scratch_);
+        }
+        return snap.size();
     }
 
     [[nodiscard]] std::size_t subscriber_count(std::string_view topic) const noexcept {
-        auto it = topics_.find(std::string(topic));
+        auto it = topics_.find(topic);
         return it == topics_.end() ? 0 : it->second.size();
     }
 
 private:
-    std::unordered_map<std::string, std::vector<Subscriber>> topics_;
+    struct SvHash {
+        using is_transparent = void;
+        [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
+            return static_cast<std::size_t>(fnv1a_64(sv));
+        }
+        [[nodiscard]] std::size_t operator()(const std::string& s) const noexcept {
+            return static_cast<std::size_t>(fnv1a_64(s));
+        }
+    };
+    struct SvEq {
+        using is_transparent = void;
+        [[nodiscard]] bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+    };
+
+    std::unordered_map<std::string, std::vector<Subscriber>, SvHash, SvEq> topics_;
     std::vector<std::uint8_t> scratch_;
+    bool                      publishing_ = false;
 };
 
 } // namespace chttp::ws

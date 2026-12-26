@@ -55,6 +55,12 @@ bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_vi
 
     const std::string client_key = make_random_ws_key();
     const std::string expected_accept = compute_accept_key(client_key);
+    // Seed masking PRNG per connection (RFC 6455 §10.3).
+    {
+        std::random_device rd;
+        mask_seq_ = rd();
+        if (mask_seq_ == 0) mask_seq_ = 0x13579BDFu;
+    }
 
     std::string req;
     req.reserve(256);
@@ -95,7 +101,15 @@ bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_vi
             close();
             return false;
         }
-        if (resp.get_header("Sec-WebSocket-Accept") != expected_accept) {
+        if (resp.get_header("Sec-WebSocket-Accept") != expected_accept ||
+            !simd::eq_icase_lower_lit(resp.get_header("Upgrade"), "websocket")) {
+            close();
+            return false;
+        }
+        const std::string_view chdr = resp.get_header("Connection");
+        if (!simd::eq_icase_lower_lit(chdr, "upgrade") &&
+            chdr.find("Upgrade") == std::string_view::npos &&
+            chdr.find("upgrade") == std::string_view::npos) {
             close();
             return false;
         }
@@ -178,12 +192,17 @@ bool WsClient::recv_message(Opcode& out_opcode, std::string& out_payload) noexce
                     continue;
                 }
                 if (f.opcode == Opcode::Continuation) {
-                    if (!in_frag || frag.size() + f.payload_len > kMaxMessageSize) {
+                    if (!in_frag || frag.size() > kMaxMessageSize ||
+                        f.payload_len > kMaxMessageSize - frag.size()) {
                         close();
                         return false;
                     }
                     frag.append(reinterpret_cast<const char*>(f.payload), f.payload_len);
                     if (!f.fin) continue;
+                    if (frag_opcode == Opcode::Text && !validate_utf8(frag)) {
+                        close();
+                        return false;
+                    }
                     out_opcode = frag_opcode;
                     out_payload = std::move(frag);
                     return true;
@@ -201,6 +220,10 @@ bool WsClient::recv_message(Opcode& out_opcode, std::string& out_payload) noexce
                     frag_opcode = f.opcode;
                     frag.assign(reinterpret_cast<const char*>(f.payload), f.payload_len);
                     continue;
+                }
+                if (f.opcode == Opcode::Text && !validate_utf8(f.as_text())) {
+                    close();
+                    return false;
                 }
                 out_opcode = f.opcode;
                 out_payload.assign(reinterpret_cast<const char*>(f.payload), f.payload_len);

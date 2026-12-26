@@ -204,6 +204,9 @@ std::unique_ptr<HttpClient::Conn> HttpClient::acquire_conn(std::string_view host
 
 void HttpClient::release_conn(std::unique_ptr<Conn> c) noexcept {
     if (!c) return;
+    // Drop previous response bytes immediately; cap idle buffer capacity.
+    c->recv_buf.clear();
+    if (c->recv_buf.capacity() > 65536) c->recv_buf.shrink_to_fit();
     bool pooled = false;
     {
         std::lock_guard<std::mutex> lk(mutex_);
@@ -222,10 +225,23 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
     Attempt att;
     ClientResponse& resp = att.resp;
 
-    std::string host_hdr(host);
-    if ((!use_tls && port != 80) || (use_tls && port != 443)) {
-        host_hdr.push_back(':');
-        host_hdr.append(std::to_string(port));
+    char host_stack[280];
+    std::string host_heap;
+    std::string_view host_hdr;
+    const bool need_port = (!use_tls && port != 80) || (use_tls && port != 443);
+    if (!need_port) {
+        host_hdr = host;
+    } else if (host.size() + 7 <= sizeof(host_stack)) {
+        std::memcpy(host_stack, host.data(), host.size());
+        host_stack[host.size()] = ':';
+        const auto [p, ec] = std::to_chars(host_stack + host.size() + 1, host_stack + sizeof(host_stack), port);
+        (void)ec;
+        host_hdr = std::string_view(host_stack, static_cast<std::size_t>(p - host_stack));
+    } else {
+        host_heap.assign(host);
+        host_heap.push_back(':');
+        host_heap.append(std::to_string(port));
+        host_hdr = host_heap;
     }
 
     const std::size_t est = body.size() + path.size() + host_hdr.size() + 256 + extra_count * 64;
@@ -249,6 +265,12 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
     c.recv_buf.clear();
     std::string decoded;
     std::uint8_t tmp[16384];
+    bool headers_done = false;
+    bool is_chunked = false;
+    bool has_cl = false;
+    bool resp_keep_alive = false;
+    std::size_t header_end_len = 0;
+
     for (;;) {
         std::size_t nread = 0;
         IoResult r = recv_bytes(c, tmp, sizeof(tmp), nread);
@@ -256,45 +278,79 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
             c.recv_buf.append(reinterpret_cast<const char*>(tmp), nread);
             att.got_any_bytes = true;
         } else if (r == IoResult::Eof) {
+            // EOF-delimited body (HTTP/1.0 or Connection: close without Content-Length).
+            if (headers_done && !is_chunked && !has_cl) {
+                resp.body = c.recv_buf.substr(header_end_len);
+                resp.ok = true;
+                att.reusable = false;
+            }
             break;
         } else {
             return att;
         }
 
-        HttpResponseView view;
-        std::size_t consumed = 0;
-        ParseResult pr = Http1Parser::parse_response(c.recv_buf, view, consumed,
-                                                     method == HttpMethod::HEAD);
-        if (pr == ParseResult::Complete) {
-            resp.ok           = true;
+        if (!headers_done) {
+            HttpResponseView view;
+            std::size_t consumed = 0;
+            ParseResult pr = Http1Parser::parse_response(c.recv_buf, view, consumed,
+                                                         method == HttpMethod::HEAD);
+            if (pr == ParseResult::Incomplete) continue;
+            if (pr == ParseResult::Error) return att;
+
+            // Skip 1xx interim responses (e.g. 100 Continue, 103 Early Hints), preserving 101.
+            if (view.status_code >= 100 && view.status_code < 200 && view.status_code != 101) {
+                c.recv_buf.erase(0, consumed);
+                continue;
+            }
+
             resp.status_code  = view.status_code;
             resp.content_type = std::string(view.get_header("Content-Type"));
             resp.location     = std::string(view.get_header("Location"));
-            // Raw header block (status line + headers, through the blank line).
-            if (const std::size_t he = c.recv_buf.find("\r\n\r\n"); he != std::string::npos) {
-                resp.raw_headers = c.recv_buf.substr(0, he + 4);
+            resp_keep_alive   = keep_alive && view.keep_alive;
+            is_chunked        = view.chunked;
+            has_cl            = (view.content_length > 0) || !view.get_header("Content-Length").empty();
+            header_end_len    = view.chunked ? consumed
+                              : (view.content_length > 0 ? consumed - view.content_length : consumed);
+            resp.raw_headers  = c.recv_buf.substr(0, header_end_len);
+            headers_done      = true;
+
+            if (method == HttpMethod::HEAD || view.status_code == 204 || view.status_code == 304) {
+                resp.ok = true;
+                att.reusable = resp_keep_alive;
+                return att;
             }
-            if (method == HttpMethod::HEAD) {
-                // body stays empty; Content-Length in raw_headers carries the size.
-            } else if (view.chunked) {
-                decoded.resize(view.body.size());
-                std::size_t dlen = 0, dcons = 0;
-                const ParseResult cr = Http1Parser::decode_chunked(view.body, decoded.data(), decoded.size(), dlen, dcons);
-                if (cr == ParseResult::Complete) {
-                    decoded.resize(dlen);
-                    resp.body = std::move(decoded);
-                } else if (cr == ParseResult::Incomplete) {
-                    continue;
-                } else {
-                    return att; // headers were valid (ok=true), body undecodable
-                }
-            } else {
+            if (!is_chunked && has_cl) {
                 resp.body = std::string(view.body);
+                resp.ok = true;
+                att.reusable = resp_keep_alive;
+                return att;
             }
-            att.reusable = keep_alive && view.keep_alive;
-            return att;
+            if (!is_chunked && !has_cl) {
+                if (!resp_keep_alive) continue; // read until EOF
+                resp.ok = true;
+                att.reusable = true;
+                return att;
+            }
         }
-        if (pr == ParseResult::Error) return att;
+
+        if (is_chunked) {
+            const std::string_view csrc(c.recv_buf.data() + header_end_len,
+                                        c.recv_buf.size() - header_end_len);
+            decoded.resize(csrc.size());
+            std::size_t dlen = 0, dcons = 0;
+            const ParseResult cr = Http1Parser::decode_chunked(csrc, decoded.data(), decoded.size(), dlen, dcons);
+            if (cr == ParseResult::Complete) {
+                decoded.resize(dlen);
+                resp.body = std::move(decoded);
+                resp.ok = true;
+                att.reusable = resp_keep_alive;
+                return att;
+            }
+            if (cr == ParseResult::Error) {
+                resp.ok = false;
+                return att;
+            }
+        }
     }
     return att;
 }
@@ -309,10 +365,12 @@ ClientResponse HttpClient::request(HttpMethod method,
                                    bool use_tls,
                                    const Header* extra,
                                    std::size_t extra_count) noexcept {
-    std::string cur_host(host);
-    std::string cur_path(path);
-    std::string cur_body(body);
-    std::string cur_ct(content_type);
+    // Zero-copy fast path: only materialize owning strings if a redirect occurs.
+    std::string owned_host, owned_path, owned_body, owned_ct;
+    std::string_view cur_host = host;
+    std::string_view cur_path = path;
+    std::string_view cur_body = body;
+    std::string_view cur_ct   = content_type;
     std::uint16_t cur_port = port;
     bool cur_tls = use_tls;
     HttpMethod cur_method = method;
@@ -355,45 +413,54 @@ ClientResponse HttpClient::request(HttpMethod method,
         std::string loc = resp.location;
         if (const std::size_t hash = loc.find('#'); hash != std::string::npos) loc.resize(hash);
 
-        std::string next_host = cur_host;
+        std::string next_host(cur_host);
         std::uint16_t next_port = cur_port;
         bool next_tls = cur_tls;
         std::string next_path;
         if (loc.starts_with("http://") || loc.starts_with("https://")) {
             ParsedUrl u = parse_url(loc);
             if (!u.valid) return resp;
-            next_host = u.host;
+            next_host = std::move(u.host);
             next_port = u.port;
             next_tls  = u.tls;
-            next_path = u.path;
+            next_path = std::move(u.path);
         } else if (!loc.empty() && loc[0] == '/') {
-            next_path = loc;
+            next_path = std::move(loc);
         } else if (!loc.empty()) {
             const std::size_t slash = cur_path.rfind('/');
-            next_path = (slash == std::string::npos ? std::string("/") : cur_path.substr(0, slash + 1)) + loc;
+            next_path = (slash == std::string_view::npos ? std::string("/") : std::string(cur_path.substr(0, slash + 1))) + loc;
         } else {
             return resp;
         }
+
+        // Materialize body/ct only when actually following a redirect.
+        if (owned_body.empty() && !cur_body.empty()) owned_body.assign(cur_body);
+        if (owned_ct.empty() && !cur_ct.empty()) owned_ct.assign(cur_ct);
 
         // Method rewriting (RFC 9110 §15.4): 303 always GET (except HEAD);
         // 301/302 turn POST into GET; 307/308 preserve method and body.
         if (code == 303 && cur_method != HttpMethod::HEAD) {
             cur_method = HttpMethod::GET;
-            cur_body.clear();
-            cur_ct.clear();
+            owned_body.clear();
+            owned_ct.clear();
         } else if ((code == 301 || code == 302) && cur_method == HttpMethod::POST) {
             cur_method = HttpMethod::GET;
-            cur_body.clear();
-            cur_ct.clear();
+            owned_body.clear();
+            owned_ct.clear();
         }
-        if (next_host != cur_host) {
-            cur_extra = nullptr; // don't leak custom headers to another host
+        // Strip custom headers on cross-origin redirect OR HTTPS->HTTP downgrade.
+        if (next_host != cur_host || next_port != cur_port || (cur_tls && !next_tls)) {
+            cur_extra = nullptr;
             cur_extra_count = 0;
         }
-        cur_host = std::move(next_host);
+        owned_host = std::move(next_host);
+        owned_path = std::move(next_path);
+        cur_host = owned_host;
+        cur_path = owned_path;
+        cur_body = owned_body;
+        cur_ct   = owned_ct;
         cur_port = next_port;
         cur_tls  = next_tls;
-        cur_path = std::move(next_path);
         ++redirects;
     }
 }

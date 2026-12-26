@@ -141,17 +141,30 @@ DecodeStatus decode_frame(std::uint8_t* buf, std::size_t len,
     const std::uint8_t b0 = buf[0];
     const std::uint8_t b1 = buf[1];
 
+    // RFC 6455 §5.2: RSV1/RSV2/RSV3 must be 0 when no extension is negotiated.
+    if (CHTTP_UNLIKELY((b0 & 0x70) != 0)) return DecodeStatus::Error;
+
     out.fin    = (b0 & 0x80) != 0;
-    out.opcode = static_cast<Opcode>(b0 & 0x0F);
+    const std::uint8_t op = b0 & 0x0F;
+    // Reject reserved opcodes (0x3-0x7, 0xB-0xF).
+    const bool is_data    = (op == 0x0 || op == 0x1 || op == 0x2);
+    const bool is_control = (op == 0x8 || op == 0x9 || op == 0xA);
+    if (CHTTP_UNLIKELY(!is_data && !is_control)) return DecodeStatus::Error;
+    out.opcode = static_cast<Opcode>(op);
     out.masked = (b1 & 0x80) != 0;
 
     std::uint64_t payload_len = b1 & 0x7F;
     std::size_t pos = 2;
 
+    if (is_control && (!out.fin || payload_len > 125)) {
+        return DecodeStatus::Error; // RFC 6455 §5.5
+    }
+
     if (payload_len == 126) {
         if (len < pos + 2) return DecodeStatus::Incomplete;
         payload_len = (static_cast<std::uint64_t>(buf[pos]) << 8) |
                        static_cast<std::uint64_t>(buf[pos + 1]);
+        if (CHTTP_UNLIKELY(payload_len < 126)) return DecodeStatus::Error; // non-minimal length
         pos += 2;
     } else if (payload_len == 127) {
         if (len < pos + 8) return DecodeStatus::Incomplete;
@@ -160,6 +173,7 @@ DecodeStatus decode_frame(std::uint8_t* buf, std::size_t len,
         for (int i = 0; i < 8; ++i) {
             payload_len = (payload_len << 8) | buf[pos + i];
         }
+        if (CHTTP_UNLIKELY(payload_len <= 65535)) return DecodeStatus::Error; // non-minimal length
         pos += 8;
     }
 
@@ -169,13 +183,28 @@ DecodeStatus decode_frame(std::uint8_t* buf, std::size_t len,
         pos += 4;
     }
 
-    if (len < pos + payload_len) return DecodeStatus::Incomplete;
+    if (len - pos < payload_len) return DecodeStatus::Incomplete;
 
     out.payload = buf + pos;
     out.payload_len = static_cast<std::size_t>(payload_len);
 
     if (out.masked && unmask_inplace && out.payload_len > 0) {
         simd::ws_xor_mask(out.payload, out.payload_len, out.mask_key);
+    }
+
+    // RFC 6455 §5.5.1 / §7.4: Close payload must be 0 or >= 2 bytes with valid code & UTF-8 reason.
+    if (out.opcode == Opcode::Close && out.payload_len > 0) {
+        if (out.payload_len == 1) return DecodeStatus::Error;
+        const std::uint16_t code =
+            (static_cast<std::uint16_t>(out.payload[0]) << 8) | out.payload[1];
+        const bool valid_code = (code >= 1000 && code <= 1003) ||
+                                (code >= 1007 && code <= 1011) ||
+                                (code >= 3000 && code <= 4999);
+        if (!valid_code) return DecodeStatus::Error;
+        if (out.payload_len > 2 &&
+            !validate_utf8({reinterpret_cast<const char*>(out.payload + 2), out.payload_len - 2})) {
+            return DecodeStatus::Error;
+        }
     }
 
     consumed = pos + out.payload_len;

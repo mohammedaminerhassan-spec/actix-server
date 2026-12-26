@@ -7,6 +7,7 @@
   #include <openssl/bio.h>
   #include <openssl/err.h>
   #include <openssl/ssl.h>
+  #include <openssl/x509v3.h>
 
 namespace chttp {
 
@@ -113,6 +114,14 @@ TlsSession::TlsSession(const TlsContext& ctx, std::string_view sni_host) noexcep
         if (!sni_host.empty()) {
             std::string host(sni_host);
             SSL_set_tlsext_host_name(ssl, host.c_str());
+            // Verify certificate hostname / IP against peer when SSL_VERIFY_PEER is active.
+            X509_VERIFY_PARAM* param = SSL_get0_param(ssl);
+            if (param) {
+                if (X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str()) != 1) {
+                    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+                    X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size());
+                }
+            }
         }
     }
 

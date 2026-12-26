@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -122,7 +123,7 @@ private:
 
     std::size_t           max_table_bytes_;
     std::size_t           dynamic_bytes_ = 0;
-    std::vector<DynEntry> dynamic_table_;
+    std::deque<DynEntry>  dynamic_table_;
 };
 
 // ============================================================================

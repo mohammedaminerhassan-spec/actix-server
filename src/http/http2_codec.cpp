@@ -247,11 +247,7 @@ bool huff_decode(const std::uint8_t* src, std::size_t len, std::string& out) noe
             const int bit = (byte >> b) & 1;
             const int next = tree.nodes[cur].child[bit];
             if (next < 0) {
-                // Only valid if remaining bits are EOS prefix (all 1s, <= 7 bits)
-                if (bit == 1 && all_ones && depth < 8) {
-                    cur = 0;
-                    continue;
-                }
+                // RFC 7541 §5.2: EOS symbol/prefix is forbidden inside a Huffman string.
                 return false;
             }
             cur = next;
@@ -375,7 +371,9 @@ void HpackCodec::set_max_table_bytes(std::size_t bytes) noexcept {
 }
 
 void HpackCodec::add_dynamic(std::string_view name, std::string_view value) noexcept {
-    const std::size_t entry_size = name.size() + value.size() + 32;
+    std::string name_copy(name);
+    std::string val_copy(value);
+    const std::size_t entry_size = name_copy.size() + val_copy.size() + 32;
     if (entry_size > max_table_bytes_) {
         dynamic_table_.clear();
         dynamic_bytes_ = 0;
@@ -385,7 +383,7 @@ void HpackCodec::add_dynamic(std::string_view name, std::string_view value) noex
         dynamic_bytes_ -= dynamic_table_.back().size();
         dynamic_table_.pop_back();
     }
-    dynamic_table_.insert(dynamic_table_.begin(), DynEntry{std::string(name), std::string(value)});
+    dynamic_table_.push_front(DynEntry{std::move(name_copy), std::move(val_copy)});
     dynamic_bytes_ += entry_size;
 }
 
@@ -483,7 +481,8 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
         return true;
     };
 
-    auto lookup_index = [&](std::size_t idx, std::string_view& name, std::string_view& val) -> bool {
+    auto lookup_index = [&](std::size_t idx, std::string_view& name, std::string_view& val, bool& from_dyn) -> bool {
+        from_dyn = false;
         if (idx == 0) return false;
         if (idx <= kStaticTableSize) {
             name = kStaticTable[idx].name;
@@ -494,7 +493,17 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
         if (d >= dynamic_table_.size()) return false;
         name = dynamic_table_[d].name;
         val  = dynamic_table_[d].value;
+        from_dyn = true;
         return true;
+    };
+
+    // Copy dynamic-table slices into scratch_out so subsequent add_dynamic()
+    // evictions in the same header block can never leave dangling string_views.
+    auto stash_in_scratch = [&](std::string_view src_sv, std::size_t& out_off, std::size_t& out_len) -> std::string_view {
+        out_off = scratch_out.size();
+        out_len = src_sv.size();
+        scratch_out.append(src_sv.data(), src_sv.size());
+        return std::string_view(scratch_out.data() + out_off, out_len);
     };
 
     while (pos < len) {
@@ -504,28 +513,42 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
             std::size_t idx = 0;
             if (!decode_int(src, len, pos, 7, idx)) return false;
             std::string_view name, val;
-            if (!lookup_index(idx, name, val)) return false;
+            bool from_dyn = false;
+            if (!lookup_index(idx, name, val, from_dyn)) return false;
+            const std::size_t hidx = out_headers.size();
             if (!out_headers.push_back(Header{name, val})) return false;
+            if (from_dyn) {
+                std::size_t noff = 0, nlen = 0, voff = 0, vlen = 0;
+                stash_in_scratch(name, noff, nlen);
+                stash_in_scratch(val, voff, vlen);
+                fixes[fix_count++] = {hidx, true, noff, nlen};
+                fixes[fix_count++] = {hidx, false, voff, vlen};
+            }
         } else if ((b & 0xC0) == 0x40) {
             // Literal Header Field with Incremental Indexing
             std::size_t idx = 0;
             if (!decode_int(src, len, pos, 6, idx)) return false;
             std::string_view name, val;
-            bool name_dyn = false;
+            bool name_stash = false;
             std::size_t noff = 0, nlen = 0, voff = 0, vlen = 0;
             if (idx > 0) {
                 std::string_view unused;
-                if (!lookup_index(idx, name, unused)) return false;
+                bool from_dyn = false;
+                if (!lookup_index(idx, name, unused, from_dyn)) return false;
+                if (from_dyn) {
+                    name = stash_in_scratch(name, noff, nlen);
+                    name_stash = true;
+                }
             } else {
                 if (!decode_str_offset(name, noff, nlen)) return false;
-                name_dyn = true;
+                name_stash = true;
             }
             if (!decode_str_offset(val, voff, vlen)) return false;
-            if (name_dyn) name = std::string_view(scratch_out.data() + noff, nlen);
+            if (name_stash) name = std::string_view(scratch_out.data() + noff, nlen);
             add_dynamic(name, val);
             const std::size_t hidx = out_headers.size();
             if (!out_headers.push_back(Header{name, val})) return false;
-            if (name_dyn) fixes[fix_count++] = {hidx, true, noff, nlen};
+            if (name_stash) fixes[fix_count++] = {hidx, true, noff, nlen};
             fixes[fix_count++] = {hidx, false, voff, vlen};
         } else if ((b & 0xE0) == 0x20) {
             // Dynamic Table Size Update
@@ -537,19 +560,24 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
             std::size_t idx = 0;
             if (!decode_int(src, len, pos, 4, idx)) return false;
             std::string_view name, val;
-            bool name_dyn = false;
+            bool name_stash = false;
             std::size_t noff = 0, nlen = 0, voff = 0, vlen = 0;
             if (idx > 0) {
                 std::string_view unused;
-                if (!lookup_index(idx, name, unused)) return false;
+                bool from_dyn = false;
+                if (!lookup_index(idx, name, unused, from_dyn)) return false;
+                if (from_dyn) {
+                    name = stash_in_scratch(name, noff, nlen);
+                    name_stash = true;
+                }
             } else {
                 if (!decode_str_offset(name, noff, nlen)) return false;
-                name_dyn = true;
+                name_stash = true;
             }
             if (!decode_str_offset(val, voff, vlen)) return false;
             const std::size_t hidx = out_headers.size();
             if (!out_headers.push_back(Header{name, val})) return false;
-            if (name_dyn) fixes[fix_count++] = {hidx, true, noff, nlen};
+            if (name_stash) fixes[fix_count++] = {hidx, true, noff, nlen};
             fixes[fix_count++] = {hidx, false, voff, vlen};
         }
     }

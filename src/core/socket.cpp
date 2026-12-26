@@ -268,7 +268,10 @@ TcpSocket TcpSocket::accept_one() noexcept {
     TcpSocket client(c);
     client.set_nonblocking(true);
 #endif
+#if !defined(CHTTP_PLATFORM_LINUX)
+    // On Linux, TCP_NODELAY is inherited from the listening socket (set in listen_tcp).
     client.set_nodelay(true);
+#endif
     return client;
 }
 
@@ -323,10 +326,10 @@ TcpSocket TcpSocket::connect_tcp(std::string_view host, std::uint16_t port,
             int so_err = 0;
             socklen_t sl = sizeof(so_err);
 #if defined(CHTTP_PLATFORM_WINDOWS)
-            ::getsockopt(static_cast<SOCKET>(sock.native_handle()), SOL_SOCKET, SO_ERROR,
-                         reinterpret_cast<char*>(&so_err), &sl);
+            if (::getsockopt(static_cast<SOCKET>(sock.native_handle()), SOL_SOCKET, SO_ERROR,
+                             reinterpret_cast<char*>(&so_err), &sl) != 0) return {};
 #else
-            ::getsockopt(sock.native_handle(), SOL_SOCKET, SO_ERROR, &so_err, &sl);
+            if (::getsockopt(sock.native_handle(), SOL_SOCKET, SO_ERROR, &so_err, &sl) != 0) return {};
 #endif
             if (so_err != 0) return {};
         }

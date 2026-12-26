@@ -6,6 +6,7 @@
 #include "simdjson.h"
 
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -31,14 +32,25 @@ public:
         return parser_.iterate(padded);
     }
 
+    // Zero-copy parse when caller's buffer already includes SIMDJSON_PADDING slack.
+    [[nodiscard]] simdjson::simdjson_result<simdjson::ondemand::document>
+    parse_padded(const char* data, std::size_t len, std::size_t capacity) noexcept {
+        return parser_.iterate(data, len, capacity);
+    }
+
     [[nodiscard]] simdjson::simdjson_result<simdjson::ondemand::document>
     parse(std::string_view raw) noexcept {
-        // Reuse internal padded buffer to avoid malloc on every request!
+        // Reuse internal padded buffer to avoid malloc on every request;
+        // reclaim oversized buffer after rare huge payloads.
         if (padded_buf_.size() < raw.size()) {
             padded_buf_ = simdjson::padded_string(raw.data(), raw.size());
         } else {
-            std::memcpy(padded_buf_.data(), raw.data(), raw.size());
-            std::memset(padded_buf_.data() + raw.size(), 0, simdjson::SIMDJSON_PADDING);
+            if (CHTTP_UNLIKELY(padded_buf_.size() > 65536 && raw.size() <= 16384)) {
+                padded_buf_ = simdjson::padded_string(raw.data(), raw.size());
+            } else {
+                std::memcpy(padded_buf_.data(), raw.data(), raw.size());
+                std::memset(padded_buf_.data() + raw.size(), 0, simdjson::SIMDJSON_PADDING);
+            }
         }
         return parser_.iterate(padded_buf_.data(), raw.size(), padded_buf_.size() + simdjson::SIMDJSON_PADDING);
     }
@@ -89,9 +101,32 @@ public:
         comma_ = false;
     }
 
+    // Fast path for trusted literal keys containing no quote/backslash/control chars.
+    CHTTP_FORCE_INLINE void key_raw(std::string_view k) noexcept {
+        maybe_comma();
+        put_char('"');
+        if (!k.empty()) put_raw(k.data(), k.size());
+        put_raw("\":", 2);
+        comma_ = false;
+    }
+
     CHTTP_FORCE_INLINE void val_string(std::string_view v) noexcept {
         maybe_comma();
         write_escaped_string(v);
+        comma_ = true;
+    }
+
+    CHTTP_FORCE_INLINE void val_string_raw(std::string_view v) noexcept {
+        maybe_comma();
+        put_char('"');
+        if (!v.empty()) put_raw(v.data(), v.size());
+        put_char('"');
+        comma_ = true;
+    }
+
+    CHTTP_FORCE_INLINE void write_raw_json(std::string_view json_fragment) noexcept {
+        maybe_comma();
+        if (!json_fragment.empty()) put_raw(json_fragment.data(), json_fragment.size());
         comma_ = true;
     }
 
@@ -110,6 +145,18 @@ public:
 
     CHTTP_FORCE_INLINE void val_int(std::int64_t v) noexcept {
         maybe_comma();
+        if (CHTTP_LIKELY(v >= 0 && v < 100)) {
+            if (CHTTP_UNLIKELY(pos_ + 2 > cap_)) { overflow_ = true; return; }
+            if (v < 10) {
+                dst_[pos_++] = static_cast<char>('0' + v);
+            } else {
+                const std::int64_t q = v / 10;
+                dst_[pos_++] = static_cast<char>('0' + q);
+                dst_[pos_++] = static_cast<char>('0' + (v - q * 10));
+            }
+            comma_ = true;
+            return;
+        }
         if (CHTTP_UNLIKELY(pos_ + 24 > cap_)) { overflow_ = true; return; }
         const auto [ptr, ec] = std::to_chars(dst_ + pos_, dst_ + cap_, v);
         if (ec == std::errc{}) pos_ = static_cast<std::size_t>(ptr - dst_);
@@ -119,6 +166,18 @@ public:
 
     CHTTP_FORCE_INLINE void val_uint(std::uint64_t v) noexcept {
         maybe_comma();
+        if (CHTTP_LIKELY(v < 100)) {
+            if (CHTTP_UNLIKELY(pos_ + 2 > cap_)) { overflow_ = true; return; }
+            if (v < 10) {
+                dst_[pos_++] = static_cast<char>('0' + v);
+            } else {
+                const std::uint64_t q = v / 10;
+                dst_[pos_++] = static_cast<char>('0' + q);
+                dst_[pos_++] = static_cast<char>('0' + (v - q * 10));
+            }
+            comma_ = true;
+            return;
+        }
         if (CHTTP_UNLIKELY(pos_ + 24 > cap_)) { overflow_ = true; return; }
         const auto [ptr, ec] = std::to_chars(dst_ + pos_, dst_ + cap_, v);
         if (ec == std::errc{}) pos_ = static_cast<std::size_t>(ptr - dst_);
@@ -127,6 +186,7 @@ public:
     }
 
     CHTTP_FORCE_INLINE void val_double(double v) noexcept {
+        if (CHTTP_UNLIKELY(!std::isfinite(v))) { val_null(); return; }
         maybe_comma();
         if (CHTTP_UNLIKELY(pos_ + 32 > cap_)) { overflow_ = true; return; }
         const auto [ptr, ec] = std::to_chars(dst_ + pos_, dst_ + cap_, v);
@@ -137,12 +197,21 @@ public:
 
     // Convenience key-value pairs
     CHTTP_FORCE_INLINE void kv(std::string_view k, std::string_view v) noexcept { key(k); val_string(v); }
-    CHTTP_FORCE_INLINE void kv(std::string_view k, const char* v) noexcept      { key(k); val_string(v); }
+    CHTTP_FORCE_INLINE void kv(std::string_view k, const char* v) noexcept      { key(k); val_string(v ? std::string_view(v) : std::string_view{}); }
     CHTTP_FORCE_INLINE void kv(std::string_view k, bool v) noexcept             { key(k); val_bool(v); }
     CHTTP_FORCE_INLINE void kv(std::string_view k, std::int64_t v) noexcept     { key(k); val_int(v); }
     CHTTP_FORCE_INLINE void kv(std::string_view k, int v) noexcept              { key(k); val_int(v); }
     CHTTP_FORCE_INLINE void kv(std::string_view k, std::uint64_t v) noexcept    { key(k); val_uint(v); }
     CHTTP_FORCE_INLINE void kv(std::string_view k, double v) noexcept           { key(k); val_double(v); }
+
+    // Unescaped-key convenience pairs for compile-time literal keys.
+    CHTTP_FORCE_INLINE void kv_raw(std::string_view k, std::string_view v) noexcept { key_raw(k); val_string(v); }
+    CHTTP_FORCE_INLINE void kv_raw(std::string_view k, const char* v) noexcept      { key_raw(k); val_string(v ? std::string_view(v) : std::string_view{}); }
+    CHTTP_FORCE_INLINE void kv_raw(std::string_view k, bool v) noexcept             { key_raw(k); val_bool(v); }
+    CHTTP_FORCE_INLINE void kv_raw(std::string_view k, std::int64_t v) noexcept     { key_raw(k); val_int(v); }
+    CHTTP_FORCE_INLINE void kv_raw(std::string_view k, int v) noexcept              { key_raw(k); val_int(v); }
+    CHTTP_FORCE_INLINE void kv_raw(std::string_view k, std::uint64_t v) noexcept    { key_raw(k); val_uint(v); }
+    CHTTP_FORCE_INLINE void kv_raw(std::string_view k, double v) noexcept           { key_raw(k); val_double(v); }
 
 private:
     CHTTP_FORCE_INLINE void put_char(char c) noexcept {

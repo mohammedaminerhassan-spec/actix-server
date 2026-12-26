@@ -5,7 +5,6 @@
 #include "chttp/core/date_cache.hpp"
 #include "chttp/core/event_loop.hpp"
 #include "chttp/core/pool.hpp"
-#include "chttp/core/ring_buffer.hpp"
 #include "chttp/core/socket.hpp"
 #include "chttp/http/http1_builder.hpp"
 #include "chttp/http/http1_parser.hpp"
@@ -47,7 +46,8 @@ struct ServerConfig {
     std::uint64_t ws_ping_interval_ms = 20000;       // Server WS ping keepalive (0 = off); no pong by next ping -> close
     bool          pin_threads      = false;          // Opt-in CPU pinning (best on isolated/dedicated hosts)
     bool          send_date_header = true;           // RFC 9110 Date header; disable for minimal wire (37 B/resp)
-    bool          use_io_uring     = false;          // Linux/liburing: batched-recv io_uring backend (opt-in; epoll default — measured faster for HTTP/1.1 on shared runners, io_uring faster for many-conn WS echo)
+    int           epoll_spin_iters = 8;              // Spin-before-block budget on Linux epoll (0 = block immediately)
+    bool          use_io_uring     = false;          // Linux/liburing: batched-recv io_uring backend (opt-in; epoll default)
 };
 
 struct ServerStats {
@@ -109,29 +109,32 @@ private:
 
     struct Worker;
 
-    // Ultra-compact Connection struct (allocated buffers only on demand!)
+    // Ultra-compact Connection struct (packed fields, allocated buffers only on demand!)
     struct Connection {
-        TcpSocket              sock;
         TimerWheel::TimerNode* idle_timer     = nullptr;
         Worker*                worker         = nullptr;
         std::string*           pending_tx     = nullptr; // Allocated ONLY on backpressure!
         std::string*           partial_rx     = nullptr; // Allocated ONLY on split frame/req!
         std::string*           ws_frag        = nullptr; // Allocated ONLY on fragmented WS messages!
         TimerWheel::TimerNode* ws_ping_timer  = nullptr;
-        bool                   ws_awaiting_pong = false;
         TlsSession*            tls            = nullptr; // Allocated ONLY when TLS is enabled!
         h2::Session*           h2             = nullptr; // Allocated ONLY when ALPN == "h2"!
-        ws::Opcode             ws_frag_opcode = ws::Opcode::Text;
-#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
-        std::int32_t           uring_slice = -1; // slice index into the worker slab while a recv SQE is in flight
-        std::uint32_t          uring_ops   = 0;  // outstanding SQEs (recv + poll) referencing this conn
-        bool                   uring_poll_pending = false;
-        bool                   uring_deferred     = false; // closed, slot released when uring_ops hits 0
-#endif
         std::uint64_t          last_active_ms = 0;
+        TcpSocket              sock;
         std::uint32_t          tx_offset      = 0;
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+        std::int32_t           uring_slice    = -1; // slice index into the worker slab while a recv SQE is in flight
+        std::uint32_t          uring_ops      = 0;  // outstanding SQEs (recv + poll) referencing this conn
+#endif
+        ws::Opcode             ws_frag_opcode = ws::Opcode::Text;
         ConnState              state          = ConnState::Http;
         bool                   keep_alive     = true;
+        bool                   ws_awaiting_pong = false;
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+        bool                   uring_poll_pending = false;
+        bool                   uring_deferred     = false; // closed, slot released when uring_ops hits 0
+        bool                   uring_in_wait      = false; // present in UringState::wait_recv queue
+#endif
 
         Connection() noexcept = default;
         ~Connection() noexcept {
@@ -180,40 +183,52 @@ private:
         int                   free_slices[kSliceCount]{};
         int                   free_count      = 0;
         struct __kernel_timespec timeout_ts{0, 50 * 1000 * 1000}; // 50 ms tick wakeup
-        std::vector<Connection*> wait_recv; // conns waiting for a free slice
+        std::vector<Connection*> wait_recv; // FIFO queue of conns waiting for a free slice
+        std::size_t              wait_head = 0;
+
+        ~UringState() noexcept {
+            if (initialized) {
+                ::io_uring_queue_exit(&ring);
+                initialized = false;
+            }
+            if (slices) {
+                aligned_free_bytes(slices);
+                slices = nullptr;
+            }
+        }
     };
 #endif
 
     struct alignas(kCacheLineSize) Worker {
-        HttpServer*            server = nullptr;
-        std::size_t            id     = 0;
-        TcpSocket              listen_sock; // Per-worker SO_REUSEPORT socket on Linux
-        EventLoop              loop;
-        ObjectPool<Connection> conn_pool;
-        RawBuf<std::uint8_t>   recv_buf;
-        RawBuf<char>           send_buf;
-        Arena                  arena;
-        ws::BroadcastHub       ws_hub;
-        std::thread            thread;
-        std::uint64_t          now_ms       = 0; // Cached clock, refreshed every 64 polls / on timeout
-        std::uint32_t          poll_tick    = 0;
-        std::uint64_t          last_date_ms = 0;
+        HttpServer*                               server = nullptr;
+        std::size_t                               id     = 0;
+        TcpSocket                                 listen_sock; // Per-worker SO_REUSEPORT socket on Linux
+        EventLoop                                 loop;
+        ObjectPool<Connection, alignof(Connection)> conn_pool;
+        RawBuf<std::uint8_t>                      recv_buf;
+        RawBuf<char>                              send_buf;
+        Arena                                     arena;
+        ws::BroadcastHub                          ws_hub;
+        std::string                               ws_reply_scratch;
+        std::thread                               thread;
+        std::uint64_t                             now_ms       = 0; // Cached clock, refreshed every 64 polls / on timeout
+        std::uint32_t                             poll_tick    = 0;
+        std::uint64_t                             last_date_ms = 0;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
         std::unique_ptr<UringState> uring;
         bool                   uring_mode = false;
         std::vector<Connection*> deferred; // closed conns with SQEs in flight (slot freed at last CQE)
 #endif
 
-        // Plain non-atomic hot-path counters (zero cache-line bouncing!)
-        std::uint64_t total_requests  = 0;
-        std::uint64_t total_bytes_in  = 0;
-        std::uint64_t total_bytes_out = 0;
-        std::uint64_t ws_messages_in  = 0;
-        std::uint64_t ws_messages_out = 0;
+        // Single-writer atomic hot-path counters (relaxed load+store = zero lock prefix, zero data race!)
+        std::atomic<std::uint64_t> total_requests{0};
+        std::atomic<std::uint64_t> total_bytes_in{0};
+        std::atomic<std::uint64_t> total_bytes_out{0};
+        std::atomic<std::uint64_t> active_conns{0};
+        std::atomic<std::uint64_t> ws_messages_in{0};
+        std::atomic<std::uint64_t> ws_messages_out{0};
 
-        // Per-worker static-route cache: path (<=16 B) as two words — hit path
-        // is ~6 integer compares, no Router call / TLS / hash. Only populated
-        // for param-less (static) matches, so skipping match() loses no params.
+        // Per-worker static-route cache: path (<=16 B) masked to exact length.
         struct RouteSlot {
             std::uint64_t      lo    = 0;
             std::uint64_t      hi    = 0;
@@ -225,16 +240,14 @@ private:
         RouteSlot route_cache[4];
 
         // Cached 200-response header template (prefix up to Content-Length
-        // digits + suffix after them), rebuilt at most once per second when
-        // the cached Date line rolls over. Per request: prefix memcpy +
-        // 1-2 digit stores + suffix/body copies into the cork buffer.
-        char          tmpl_prefix[160]{};
-        std::size_t   tmpl_prefix_len = 0;
-        char          tmpl_suffix[32]{};
-        std::size_t   tmpl_suffix_len = 0;
-        std::uint64_t tmpl_built_ms   = 0;
-        int           tmpl_kind       = -1; // 0=text/plain, 1=application/json
-        bool          tmpl_keep_alive = false;
+        // digits + suffix after them), synced strictly to DateCache::current_sec().
+        alignas(32) char tmpl_prefix[160]{};
+        std::size_t      tmpl_prefix_len = 0;
+        char             tmpl_suffix[32]{};
+        std::size_t      tmpl_suffix_len = 0;
+        std::int64_t     tmpl_date_sec   = -1;
+        int              tmpl_kind       = -1; // 0=text/plain, 1=application/json
+        bool             tmpl_keep_alive = false;
 
         Worker(HttpServer* srv, std::size_t worker_id, const ServerConfig& cfg) noexcept
             : server(srv)
@@ -243,7 +256,9 @@ private:
             , conn_pool(cfg.max_conns)
             , recv_buf(cfg.recv_buf_size)
             , send_buf(cfg.send_buf_size)
-            , arena(cfg.arena_size) {}
+            , arena(cfg.arena_size) {
+            loop.set_spin_iters(cfg.epoll_spin_iters);
+        }
     };
 
     static void on_accept_ev(chttp_socket_t fd, std::uint32_t events, void* ud) noexcept;
@@ -251,6 +266,7 @@ private:
     static void on_idle_timeout(void* ud) noexcept;
     static void on_ws_ping_timeout(void* ud) noexcept;
 
+    void spawn_worker(Worker* w, bool own_listen_sock) noexcept;
     void serve_worker(Worker* w) noexcept;
     void arm_idle_timer(Worker* w, Connection* conn) noexcept;
     Connection* setup_accepted(Worker* w, TcpSocket client, bool& pool_exhausted) noexcept;
@@ -271,7 +287,7 @@ private:
     void process_ws(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;
     bool write_or_queue(Connection* conn, const void* data, std::size_t len) noexcept;
     bool write_raw_or_queue(Connection* conn, const void* data, std::size_t len) noexcept;
-    void drain_tls_tx(Connection* conn) noexcept;
+    bool drain_tls_tx(Connection* conn) noexcept;
     void flush_pending(Connection* conn) noexcept;
     void close_conn(Connection* conn) noexcept;
 

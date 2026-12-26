@@ -33,7 +33,10 @@ public:
         , peak_(0)
         , memory_(nullptr)
         , free_head_(nullptr) {
-        if (capacity_ == 0) return;
+        if (capacity_ == 0 || capacity_ > static_cast<std::size_t>(-1) / kSlotSize) {
+            capacity_ = 0;
+            return;
+        }
         // Lazy slot hand-out: do NOT touch every slot to build a freelist upfront.
         // Untouched mmap/heap pages cost 0 RSS, so idle RAM stays proportional to
         // live objects instead of pool capacity (fresh slots come from next_fresh_).

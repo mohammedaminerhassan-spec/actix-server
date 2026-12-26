@@ -86,14 +86,16 @@ public:
         return *this;
     }
 
-    // O(1) bump allocation — hot path is 3 instructions
+    // O(1) bump allocation — hot path is 3 instructions (overflow-safe)
     [[nodiscard]] CHTTP_FORCE_INLINE void* alloc(std::size_t size, std::size_t align = alignof(std::max_align_t)) noexcept {
         if (CHTTP_UNLIKELY(size == 0)) return nullptr;
-        const std::uintptr_t current = reinterpret_cast<std::uintptr_t>(base_) + offset_;
+        const std::uintptr_t base    = reinterpret_cast<std::uintptr_t>(base_);
+        const std::uintptr_t current = base + offset_;
         const std::uintptr_t aligned = align_up_ptr(current, align);
-        const std::size_t new_offset = static_cast<std::size_t>(aligned - reinterpret_cast<std::uintptr_t>(base_)) + size;
+        const std::size_t    off     = static_cast<std::size_t>(aligned - base);
 
-        if (CHTTP_LIKELY(new_offset <= capacity_)) {
+        if (CHTTP_LIKELY(aligned >= current && off <= capacity_ && size <= capacity_ - off)) {
+            const std::size_t new_offset = off + size;
             offset_ = new_offset;
             if (new_offset > peak_offset_) peak_offset_ = new_offset;
             return reinterpret_cast<void*>(aligned);
@@ -103,7 +105,7 @@ public:
 
     // Allocate raw unaligned byte slice (even faster for strings/JSON)
     [[nodiscard]] CHTTP_FORCE_INLINE char* alloc_chars(std::size_t len) noexcept {
-        if (CHTTP_LIKELY(offset_ + len <= capacity_)) {
+        if (CHTTP_LIKELY(len <= capacity_ - offset_)) {
             char* ptr = reinterpret_cast<char*>(base_ + offset_);
             offset_ += len;
             if (offset_ > peak_offset_) peak_offset_ = offset_;

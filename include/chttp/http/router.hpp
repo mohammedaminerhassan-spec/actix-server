@@ -18,8 +18,14 @@
 namespace chttp {
 
 struct Response {
+    inline static constexpr const char kCtTextPlain[] = "text/plain; charset=utf-8";
+    inline static constexpr const char kCtAppJson[]   = "application/json";
+    inline static constexpr const char kCtTextHtml[]  = "text/html; charset=utf-8";
+
     int              status_code  = 200;
-    std::string_view content_type = "text/plain; charset=utf-8";
+    std::uint8_t     ct_kind_     = 0; // 0=text/plain, 1=application/json, 255=other
+    const char*      ct_ptr_      = kCtTextPlain;
+    std::string_view content_type = kCtTextPlain;
     std::string_view body_view{};
     std::string      body_owned{};
     HeaderList       extra_headers;
@@ -30,7 +36,9 @@ struct Response {
 
     CHTTP_FORCE_INLINE void reset() noexcept {
         status_code = 200;
-        content_type = "text/plain; charset=utf-8";
+        content_type = kCtTextPlain;
+        ct_ptr_ = kCtTextPlain;
+        ct_kind_ = 0;
         body_view = {};
         body_owned.clear();
         extra_headers.clear();
@@ -39,7 +47,9 @@ struct Response {
 
     CHTTP_FORCE_INLINE void text(std::string_view s, int code = 200) noexcept {
         status_code = code;
-        content_type = "text/plain; charset=utf-8";
+        content_type = kCtTextPlain;
+        ct_ptr_ = kCtTextPlain;
+        ct_kind_ = 0;
         body_view = s;
         body_owned.clear();
         content_length_override.reset();
@@ -47,7 +57,9 @@ struct Response {
 
     CHTTP_FORCE_INLINE void json(std::string_view s, int code = 200) noexcept {
         status_code = code;
-        content_type = "application/json";
+        content_type = kCtAppJson;
+        ct_ptr_ = kCtAppJson;
+        ct_kind_ = 1;
         body_view = s;
         body_owned.clear();
         content_length_override.reset();
@@ -55,7 +67,9 @@ struct Response {
 
     CHTTP_FORCE_INLINE void json_owned(std::string s, int code = 200) noexcept {
         status_code = code;
-        content_type = "application/json";
+        content_type = kCtAppJson;
+        ct_ptr_ = kCtAppJson;
+        ct_kind_ = 1;
         body_owned = std::move(s);
         body_view = body_owned;
         content_length_override.reset();
@@ -63,7 +77,9 @@ struct Response {
 
     CHTTP_FORCE_INLINE void html(std::string_view s, int code = 200) noexcept {
         status_code = code;
-        content_type = "text/html; charset=utf-8";
+        content_type = kCtTextHtml;
+        ct_ptr_ = kCtTextHtml;
+        ct_kind_ = 255;
         body_view = s;
         body_owned.clear();
         content_length_override.reset();
@@ -158,6 +174,7 @@ public:
 
     // Append a pre-dispatch middleware (see Middleware above).
     void use(Middleware mw) { middlewares_.push_back(std::move(mw)); }
+    [[nodiscard]] CHTTP_FORCE_INLINE bool has_middleware() const noexcept { return !middlewares_.empty(); }
     [[nodiscard]] std::size_t middleware_count() const noexcept { return middlewares_.size(); }
 
     // Run middleware chain, then the handler (or 404 when entry is null).

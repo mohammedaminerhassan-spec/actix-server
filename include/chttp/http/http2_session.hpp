@@ -41,8 +41,8 @@ public:
     bool feed(const std::uint8_t* data, std::size_t len) noexcept;
 
     // Access outbound encoded bytes to write to TCP/TLS socket
-    [[nodiscard]] const std::uint8_t* out_data() const noexcept { return out_buf_.data(); }
-    [[nodiscard]] std::size_t out_size() const noexcept { return out_buf_.size(); }
+    [[nodiscard]] const std::uint8_t* out_data() const noexcept { return out_buf_.data() + out_off_; }
+    [[nodiscard]] std::size_t out_size() const noexcept { return out_buf_.size() - out_off_; }
     void consume_out(std::size_t n) noexcept;
 
     // Set server request callback (invoked when a stream completes END_STREAM)
@@ -93,6 +93,9 @@ private:
     std::uint32_t                              next_stream_id_   = 1;
     std::uint32_t                              last_stream_id_   = 0;
     std::int32_t                               conn_send_window_ = 65535;
+    std::size_t                                max_body_size_    = 1024 * 1024;
+    std::size_t                                in_off_           = 0;
+    std::size_t                                out_off_          = 0;
     std::vector<std::uint8_t>                  in_buf_;
     std::vector<std::uint8_t>                  out_buf_;
     std::unordered_map<std::uint32_t, StreamBuffer> streams_;

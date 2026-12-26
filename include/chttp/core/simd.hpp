@@ -106,6 +106,23 @@ namespace chttp::simd {
     return true;
 }
 
+// Branch-minimal ASCII case-insensitive equality against a compile-time
+// lowercase literal containing only [a-z-].
+template <std::size_t N>
+[[nodiscard]] CHTTP_FORCE_INLINE bool eq_icase_lower_lit(std::string_view a, const char (&lit)[N]) noexcept {
+    if (a.size() != N - 1) return false;
+    for (std::size_t i = 0; i < N - 1; ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(lit[i]);
+        if (cb >= 'a' && cb <= 'z') {
+            if ((ca | 0x20u) != cb) return false;
+        } else if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // ============================================================================
 // Fast ASCII Lowercase In-Place (AVX2 / SSE2 / scalar)
 // ============================================================================

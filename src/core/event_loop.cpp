@@ -18,10 +18,11 @@ namespace chttp {
 EventLoop::EventLoop(std::size_t max_fds) noexcept
     : max_fds_(max_fds)
     , timers_(50, max_fds) {
-    entries_.reserve(max_fds < 1024 ? max_fds : 1024);
+    // Start compact (128 slots) to minimize idle RSS; grows lazily on demand.
+    entries_.reserve(max_fds < 128 ? max_fds : 128);
 #if defined(CHTTP_PLATFORM_LINUX)
     epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-    fd_to_idx_.assign(max_fds < 1024 ? 1024 : max_fds, -1);
+    fd_to_idx_.assign(max_fds < 128 ? max_fds : 128, -1);
 #endif
 }
 
@@ -34,7 +35,15 @@ EventLoop::~EventLoop() noexcept {
 bool EventLoop::add(chttp_socket_t fd, std::uint32_t events, EventCallback cb, void* user_data) noexcept {
     if (fd == kInvalidSocket || !cb) return false;
 #if defined(CHTTP_PLATFORM_LINUX)
-    if (epoll_fd_ < 0) return false;
+    if (epoll_fd_ < 0 || fd < 0) return false;
+    const auto fdi = static_cast<std::size_t>(fd);
+    // Prepare tracking storage before epoll_ctl so tracking stays consistent.
+    if (fdi >= fd_to_idx_.size()) {
+        fd_to_idx_.resize(fdi * 2 + 16, -1);
+    }
+    if (entries_.size() == entries_.capacity()) {
+        entries_.reserve(entries_.capacity() == 0 ? 128 : entries_.capacity() * 2);
+    }
     epoll_event ev{};
     // Store fd (never a dangling heap/vector pointer!)
     ev.data.u64 = static_cast<std::uint64_t>(fd);
@@ -43,10 +52,6 @@ bool EventLoop::add(chttp_socket_t fd, std::uint32_t events, EventCallback cb, v
                 static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET);
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) != 0) {
         return false;
-    }
-    const auto fdi = static_cast<std::size_t>(fd);
-    if (fdi >= fd_to_idx_.size()) {
-        fd_to_idx_.resize(fdi * 2 + 16, -1);
     }
     fd_to_idx_[fdi] = static_cast<int>(entries_.size());
     entries_.push_back(FdEntry{fd, events, cb, user_data});
@@ -128,8 +133,8 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
     // checks lets a co-resident client thread (wrk on shared cores) run and
     // produce the next request instead of being starved by the spinner.
     // Under load the first non-blocking check succeeds, so it costs nothing.
-    if (timeout_ms > 0 && had_events_) {
-        for (int s = 0; s < 32; ++s) {
+    if (timeout_ms > 0 && had_events_ && spin_iters_ > 0) {
+        for (int s = 0; s < spin_iters_; ++s) {
             n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, 0);
             if (n != 0) break;
             ::sched_yield();

@@ -108,8 +108,11 @@ endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(chttp PUBLIC
         -Wall -Wextra -Wpedantic
-        $<$<CONFIG:Release>:-O3 -fno-rtti>
+        $<$<CONFIG:Release>:-O3 -fno-rtti -ffunction-sections -fdata-sections>
     )
+    if(NOT APPLE AND NOT WIN32)
+        target_link_options(chttp PUBLIC $<$<CONFIG:Release>:-Wl,--gc-sections>)
+    endif()
     if(CHTTP_NATIVE_ARCH)
         target_compile_options(chttp PUBLIC ${CHTTP_ARCH_FLAGS_RELEASE})
     endif()
