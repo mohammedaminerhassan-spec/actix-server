@@ -10,6 +10,7 @@ option(CHTTP_BUILD_TESTS "Build unit and integration tests" ON)
 option(CHTTP_BUILD_BENCHMARKS "Build microbenchmarks" ON)
 option(CHTTP_NATIVE_ARCH "Optimize for host CPU (x86-64-v3 baseline + native tuning)" ON)
 option(CHTTP_ENABLE_LTO "Enable Link-Time Optimization in Release builds" ON)
+option(CHTTP_MINIMAL_RAM "Minimize static binary size & idle RSS (-fno-exceptions, no unwind tables, strip)" OFF)
 
 # Architecture flags: on x86-64 use the portable x86-64-v3 baseline (AVX2/BMI2,
 # covers every explicit SIMD path in this codebase) with native tuning.
@@ -110,8 +111,24 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wall -Wextra -Wpedantic
         $<$<CONFIG:Release>:-O3 -fno-rtti -ffunction-sections -fdata-sections>
     )
+    if(CHTTP_MINIMAL_RAM)
+        target_compile_options(chttp PRIVATE
+            $<$<CONFIG:Release>:-fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables>
+        )
+        target_compile_options(chttp_simdjson PRIVATE
+            $<$<CONFIG:Release>:-fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables>
+        )
+        if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(chttp_yyjson PRIVATE
+                $<$<CONFIG:Release>:-fno-asynchronous-unwind-tables -fno-unwind-tables>
+            )
+        endif()
+    endif()
     if(NOT APPLE AND NOT WIN32)
         target_link_options(chttp PUBLIC $<$<CONFIG:Release>:-Wl,--gc-sections>)
+        if(CHTTP_MINIMAL_RAM)
+            target_link_options(chttp PUBLIC $<$<CONFIG:Release>:-Wl,-s>)
+        endif()
     endif()
     if(CHTTP_NATIVE_ARCH)
         target_compile_options(chttp PUBLIC ${CHTTP_ARCH_FLAGS_RELEASE})

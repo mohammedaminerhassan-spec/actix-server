@@ -8,6 +8,7 @@ set(CHTTP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(CHTTP_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(CHTTP_ENABLE_TLS OFF CACHE BOOL "" FORCE) # Plain HTTP arena — match Cinatra without unused OpenSSL RSS
 set(CHTTP_NATIVE_ARCH ON CACHE BOOL "" FORCE)
+set(CHTTP_MINIMAL_RAM ON CACHE BOOL "" FORCE) # Arena-only: -fno-exceptions/unwind + strip for the RSS column
 
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../.." "${CMAKE_CURRENT_BINARY_DIR}/chttp_lib")
 
