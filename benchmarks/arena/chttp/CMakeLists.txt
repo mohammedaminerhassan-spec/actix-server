@@ -13,16 +13,27 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../.." "${CMAKE_CURRENT_BINARY_
 
 add_executable(bench_chttp main.cpp)
 target_link_libraries(bench_chttp PRIVATE chttp)
+# GCC: -flto=auto parallelizes LTRANS (silences serial-compilation note).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(BENCH_LTO_FLAG -flto=auto)
+else()
+    set(BENCH_LTO_FLAG -flto)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(chttp PRIVATE $<$<CONFIG:Release>:-flto>)
-    target_compile_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-O3 -flto>)
-    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-flto>)
+    target_compile_options(chttp PRIVATE $<$<CONFIG:Release>:${BENCH_LTO_FLAG}>)
+    target_compile_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-O3 ${BENCH_LTO_FLAG}>)
+    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:${BENCH_LTO_FLAG}>)
 endif()
 
 # Fully static binary on Linux: no ld.so/libstdc++.so faulted pages at idle
 # (lower Idle RSS), same hot code. Arena-only (library users stay dynamic).
+# Per-function sections + --gc-sections also drop the unused client path
+# (connect_tcp/getaddrinfo) from the static binary: smaller text, and no
+# glibc "getaddrinfo in statically linked applications" linker warning.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static>)
+    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections>)
+    target_compile_options(chttp PRIVATE $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
+    target_compile_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
 endif()
 
 # Profile-guided optimization (GCC only): build with -DCHTTP_PGO=generate, run
@@ -35,8 +46,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
         target_compile_options(bench_chttp PRIVATE -fprofile-generate)
         target_link_options(bench_chttp PRIVATE -fprofile-generate)
     elseif(CHTTP_PGO STREQUAL "use")
-        target_compile_options(chttp PRIVATE -fprofile-use -fprofile-correction)
-        target_compile_options(bench_chttp PRIVATE -fprofile-use -fprofile-correction)
+        # -fprofile-partial-training: TUs never run during training (clients)
+        # have no .gcda — treat them as unexecuted instead of warning.
+        target_compile_options(chttp PRIVATE -fprofile-use -fprofile-correction -fprofile-partial-training -Wno-missing-profile)
+        target_compile_options(bench_chttp PRIVATE -fprofile-use -fprofile-correction -fprofile-partial-training -Wno-missing-profile)
         target_link_options(bench_chttp PRIVATE -fprofile-use -fprofile-correction)
     endif()
 endif()

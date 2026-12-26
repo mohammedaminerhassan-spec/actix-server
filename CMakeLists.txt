@@ -8,8 +8,33 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(CHTTP_ENABLE_TLS "Enable OpenSSL TLS 1.3 + ALPN support" ON)
 option(CHTTP_BUILD_TESTS "Build unit and integration tests" ON)
 option(CHTTP_BUILD_BENCHMARKS "Build microbenchmarks" ON)
-option(CHTTP_NATIVE_ARCH "Optimize for host CPU (-march=native)" ON)
+option(CHTTP_NATIVE_ARCH "Optimize for host CPU (x86-64-v3 baseline + native tuning)" ON)
 option(CHTTP_ENABLE_LTO "Enable Link-Time Optimization in Release builds" ON)
+
+# Architecture flags: on x86-64 use the portable x86-64-v3 baseline (AVX2/BMI2,
+# covers every explicit SIMD path in this codebase) with native tuning.
+# -march=native additionally spams GCC ≥15 with '-mavx10.1 is aliased to 512
+# bit' warnings on AVX10 hosts and bakes in a non-portable ISA.
+set(CHTTP_ARCH_FLAGS "")
+if(CHTTP_NATIVE_ARCH AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86")
+        set(CHTTP_ARCH_FLAGS -march=x86-64-v3 -mtune=native)
+    else()
+        set(CHTTP_ARCH_FLAGS -march=native)
+    endif()
+endif()
+set(CHTTP_ARCH_FLAGS_RELEASE "")
+foreach(_f IN LISTS CHTTP_ARCH_FLAGS)
+    list(APPEND CHTTP_ARCH_FLAGS_RELEASE "$<$<CONFIG:Release>:${_f}>")
+endforeach()
+
+# GCC: -flto=auto parallelizes LTRANS jobs (no more serial-compilation note).
+# Clang has no =auto jobserver mode; plain -flto there.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(CHTTP_LTO_FLAG -flto=auto)
+else()
+    set(CHTTP_LTO_FLAG -flto)
+endif()
 
 # ============================================================================
 # simdjson (vendored singleheader)
@@ -34,7 +59,7 @@ target_include_directories(chttp_yyjson PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/yyjson"
 )
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(chttp_yyjson PRIVATE -O3 $<$<BOOL:${CHTTP_NATIVE_ARCH}>:-march=native>)
+    target_compile_options(chttp_yyjson PRIVATE -O3 ${CHTTP_ARCH_FLAGS})
 endif()
 
 # ============================================================================
@@ -61,11 +86,11 @@ target_include_directories(chttp PUBLIC
 # LTO in Release: cross-TU inlining (parser/router/builder) for consumers that
 # link chttp. The arena bench CMake also passes -flto (duplicates are harmless).
 if(CHTTP_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(chttp PUBLIC $<$<CONFIG:Release>:-flto>)
-    target_link_options(chttp PUBLIC $<$<CONFIG:Release>:-flto>)
-    target_compile_options(chttp_simdjson PRIVATE $<$<CONFIG:Release>:-flto>)
+    target_compile_options(chttp PUBLIC $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
+    target_link_options(chttp PUBLIC $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
+    target_compile_options(chttp_simdjson PRIVATE $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(chttp_yyjson PRIVATE $<$<CONFIG:Release>:-flto>)
+        target_compile_options(chttp_yyjson PRIVATE $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
     endif()
 endif()
 
@@ -77,7 +102,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         $<$<CONFIG:Release>:-O3 -fno-rtti>
     )
     if(CHTTP_NATIVE_ARCH)
-        target_compile_options(chttp PUBLIC $<$<CONFIG:Release>:-march=native>)
+        target_compile_options(chttp PUBLIC ${CHTTP_ARCH_FLAGS_RELEASE})
     endif()
 endif()
 

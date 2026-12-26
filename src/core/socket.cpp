@@ -134,34 +134,69 @@ bool TcpSocket::set_send_buf(int bytes) noexcept {
 #endif
 }
 
-TcpSocket TcpSocket::listen_tcp(std::string_view host, std::uint16_t port, int backlog, bool reuse_port) noexcept {
-    std::string host_str(host);
-    std::string port_str = std::to_string(port);
+namespace {
 
+// Numeric IPv4 fast path: the overwhelmingly common "127.0.0.1"/"0.0.0.0"
+// cases never touch getaddrinfo/NSS. Besides startup latency this keeps
+// statically linked binaries free of glibc's getaddrinfo link warning when
+// the client path (the only other getaddrinfo user) is garbage-collected.
+bool resolve_ipv4(std::string_view host, std::uint16_t port, bool passive_any,
+                  sockaddr_storage& out, socklen_t& out_len) noexcept {
+    sockaddr_in ain{};
+    ain.sin_family = AF_INET;
+    ain.sin_port = htons(port);
+    if (CHTTP_UNLIKELY(host.empty() || host == "0.0.0.0")) {
+        if (!passive_any) return false;
+        ain.sin_addr.s_addr = INADDR_ANY;
+    } else {
+        const std::string hs(host);
+        if (::inet_pton(AF_INET, hs.c_str(), &ain.sin_addr) != 1) return false;
+    }
+    std::memcpy(&out, &ain, sizeof(ain));
+    out_len = static_cast<socklen_t>(sizeof(ain));
+    return true;
+}
+
+// DNS fallback via getaddrinfo (dynamic builds keep full hostname support).
+bool resolve_via_getaddrinfo(std::string_view host, std::uint16_t port, bool passive,
+                             sockaddr_storage& out, socklen_t& out_len) noexcept {
+    const std::string host_str(host);
+    const std::string port_str = std::to_string(port);
     addrinfo hints{};
     hints.ai_family   = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags    = AI_PASSIVE;
-
+    if (passive) hints.ai_flags = AI_PASSIVE;
     addrinfo* res = nullptr;
-    const char* node = (host_str.empty() || host_str == "0.0.0.0") ? nullptr : host_str.c_str();
-    if (::getaddrinfo(node, port_str.c_str(), &hints, &res) != 0 || !res) {
+    const char* node = (passive && (host_str.empty() || host_str == "0.0.0.0")) ? nullptr : host_str.c_str();
+    if (::getaddrinfo(node, port_str.c_str(), &hints, &res) != 0 || !res) return false;
+    if (res->ai_addrlen > sizeof(out)) {
+        ::freeaddrinfo(res);
+        return false;
+    }
+    std::memcpy(&out, res->ai_addr, res->ai_addrlen);
+    out_len = static_cast<socklen_t>(res->ai_addrlen);
+    ::freeaddrinfo(res);
+    return true;
+}
+
+} // namespace
+
+TcpSocket TcpSocket::listen_tcp(std::string_view host, std::uint16_t port, int backlog, bool reuse_port) noexcept {
+    sockaddr_storage addr{};
+    socklen_t addrlen = 0;
+    if (!resolve_ipv4(host, port, true, addr, addrlen) &&
+        !resolve_via_getaddrinfo(host, port, true, addr, addrlen)) {
         return {};
     }
+    const int family = addr.ss_family != 0 ? addr.ss_family : AF_INET;
 
 #if defined(CHTTP_PLATFORM_WINDOWS)
-    SOCKET s = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (s == INVALID_SOCKET) {
-        ::freeaddrinfo(res);
-        return {};
-    }
+    SOCKET s = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return {};
     TcpSocket sock(static_cast<chttp_socket_t>(s));
 #else
-    int s = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (s < 0) {
-        ::freeaddrinfo(res);
-        return {};
-    }
+    int s = ::socket(family, SOCK_STREAM, 0);
+    if (s < 0) return {};
     TcpSocket sock(s);
 #endif
 
@@ -171,11 +206,11 @@ TcpSocket TcpSocket::listen_tcp(std::string_view host, std::uint16_t port, int b
     sock.set_nonblocking(true);
 
 #if defined(CHTTP_PLATFORM_WINDOWS)
-    const int br = ::bind(static_cast<SOCKET>(sock.native_handle()), res->ai_addr, static_cast<int>(res->ai_addrlen));
+    const int br = ::bind(static_cast<SOCKET>(sock.native_handle()),
+                          reinterpret_cast<sockaddr*>(&addr), static_cast<int>(addrlen));
 #else
-    const int br = ::bind(sock.native_handle(), res->ai_addr, res->ai_addrlen);
+    const int br = ::bind(sock.native_handle(), reinterpret_cast<sockaddr*>(&addr), addrlen);
 #endif
-    ::freeaddrinfo(res);
 
     if (br != 0) return {};
 
@@ -212,31 +247,21 @@ TcpSocket TcpSocket::accept_one() noexcept {
 
 TcpSocket TcpSocket::connect_tcp(std::string_view host, std::uint16_t port,
                                  std::uint32_t timeout_ms, bool nonblocking) noexcept {
-    std::string host_str(host);
-    std::string port_str = std::to_string(port);
-
-    addrinfo hints{};
-    hints.ai_family   = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-
-    addrinfo* res = nullptr;
-    if (::getaddrinfo(host_str.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+    sockaddr_storage addr{};
+    socklen_t addrlen = 0;
+    if (!resolve_ipv4(host, port, false, addr, addrlen) &&
+        !resolve_via_getaddrinfo(host, port, false, addr, addrlen)) {
         return {};
     }
+    const int family = addr.ss_family != 0 ? addr.ss_family : AF_INET;
 
 #if defined(CHTTP_PLATFORM_WINDOWS)
-    SOCKET s = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (s == INVALID_SOCKET) {
-        ::freeaddrinfo(res);
-        return {};
-    }
+    SOCKET s = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return {};
     TcpSocket sock(static_cast<chttp_socket_t>(s));
 #else
-    int s = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (s < 0) {
-        ::freeaddrinfo(res);
-        return {};
-    }
+    int s = ::socket(family, SOCK_STREAM, 0);
+    if (s < 0) return {};
     TcpSocket sock(s);
 #endif
 
@@ -244,11 +269,11 @@ TcpSocket TcpSocket::connect_tcp(std::string_view host, std::uint16_t port,
     sock.set_nonblocking(true);
 
 #if defined(CHTTP_PLATFORM_WINDOWS)
-    int cr = ::connect(static_cast<SOCKET>(sock.native_handle()), res->ai_addr, static_cast<int>(res->ai_addrlen));
+    int cr = ::connect(static_cast<SOCKET>(sock.native_handle()),
+                       reinterpret_cast<sockaddr*>(&addr), static_cast<int>(addrlen));
 #else
-    int cr = ::connect(sock.native_handle(), res->ai_addr, res->ai_addrlen);
+    int cr = ::connect(sock.native_handle(), reinterpret_cast<sockaddr*>(&addr), addrlen);
 #endif
-    ::freeaddrinfo(res);
 
     if (cr != 0) {
         const int err = last_sock_err();

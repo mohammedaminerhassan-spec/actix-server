@@ -87,9 +87,12 @@ jobs:
           mkdir -p benchmarks/arena/deps
           git clone --depth 1 --recurse-submodules --shallow-submodules \
             https://github.com/drogonframework/drogon.git benchmarks/arena/deps/drogon
+          # -w below: silence upstream Drogon warnings (e.g. deprecated
+          # CT_APPLICATION_X_JAVASCRIPT) — third-party code, not ours.
           cmake -S benchmarks/arena/deps/drogon -B benchmarks/arena/deps/drogon/build \
             -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_ORM=OFF \
+            -DCMAKE_CXX_FLAGS="-w" \
             -DCMAKE_INSTALL_PREFIX=/usr/local
           cmake --build benchmarks/arena/deps/drogon/build --parallel
           sudo cmake --install benchmarks/arena/deps/drogon/build
