@@ -1001,7 +1001,10 @@ void HttpServer::close_conn(Connection* conn) noexcept {
             if (conn->idle_timer) { w->loop.timers().cancel(conn->idle_timer); conn->idle_timer = nullptr; }
             if (conn->ws_ping_timer) { w->loop.timers().cancel(conn->ws_ping_timer); conn->ws_ping_timer = nullptr; }
             conn->ws_awaiting_pong = false;
-            conn->sock.close();
+            // shutdown() (not close()): pending SQEs hold a file reference, so
+            // close() would delay FIN until they complete — possibly never.
+            // shutdown sends FIN now and wakes the pending recv/poll with EOF.
+            ::shutdown(conn->sock.native_handle(), SHUT_RDWR);
             conn->state = ConnState::Closing;
             return;
         }
