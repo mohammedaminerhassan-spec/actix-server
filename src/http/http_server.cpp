@@ -34,6 +34,34 @@ void pin_current_thread_to_core(std::size_t worker_id) noexcept {
 #endif
 }
 
+// Inline small copy: word stores for n<=64 avoid a libc memcpy PLT call.
+CHTTP_FORCE_INLINE void copy_bytes(char* dst, const char* src, std::size_t n) noexcept {
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, src + i, 8);
+        std::memcpy(dst + i, &v, 8);
+    }
+    for (; i < n; ++i) dst[i] = src[i];
+}
+
+// Word-at-a-time equality of a string_view against a string literal.
+template <std::size_t N>
+CHTTP_FORCE_INLINE bool ct_eq(std::string_view sv, const char (&lit)[N]) noexcept {
+    if (CHTTP_UNLIKELY(sv.size() != N - 1)) return false;
+    std::size_t i = 0;
+    for (; i + 8 <= N - 1; i += 8) {
+        std::uint64_t a = 0, b = 0;
+        std::memcpy(&a, sv.data() + i, 8);
+        std::memcpy(&b, lit + i, 8);
+        if (a != b) return false;
+    }
+    for (; i < N - 1; ++i) {
+        if (sv[i] != lit[i]) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 HttpServer::HttpServer(ServerConfig cfg) noexcept
@@ -501,6 +529,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
     const std::size_t cork_cap = w->send_buf.size();
     HttpRequest req;
     Response resp;
+    const char* buf_end = reinterpret_cast<const char*>(data) + len;
 
     while (offset < len && conn->state == ConnState::Http) {
         std::string_view view(reinterpret_cast<const char*>(data + offset), len - offset);
@@ -577,10 +606,32 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             }
         }
 
-        // Route & invoke handler with O(1) arena reset
+        // Route & invoke handler with O(1) arena reset. Static routes (<=16 B
+        // paths) hit the per-worker word-key cache: the two 8-byte loads cover
+        // the whole path (a Complete parse guarantees >=15 B of trailing
+        // " HTTP/1.x\r\n..." bytes in-buffer, and the guard re-checks bounds).
+        // Only param-less matches are cached, so skipping match() is exact.
         w->arena.reset();
         resp.reset();
-        const RouteHandler* handler = router_.match(req.method, req.path, req.params);
+        const RouteHandler* handler = nullptr;
+        if (CHTTP_LIKELY(req.path.size() <= 16 && req.path.data() + 16 <= buf_end)) {
+            std::uint64_t lo = 0, hi = 0;
+            std::memcpy(&lo, req.path.data(), 8);
+            if (req.path.size() > 8) std::memcpy(&hi, req.path.data() + 8, 8);
+            auto& slot = w->route_cache[(lo ^ (lo >> 32) ^ req.path.size()) & 3];
+            if (CHTTP_LIKELY(slot.valid && slot.method == req.method && slot.len == req.path.size() &&
+                             slot.lo == lo && slot.hi == hi)) {
+                handler = slot.handler;
+            } else {
+                handler = router_.match(req.method, req.path, req.params);
+                if (handler != nullptr && req.params.empty()) {
+                    slot.lo = lo; slot.hi = hi; slot.len = req.path.size();
+                    slot.handler = handler; slot.method = req.method; slot.valid = true;
+                }
+            }
+        } else {
+            handler = router_.match(req.method, req.path, req.params);
+        }
         if (CHTTP_LIKELY(handler != nullptr)) {
             (*handler)(req, resp);
         } else {
@@ -588,9 +639,74 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         }
 
         const std::string_view body = resp.body();
+        bool built_fast = false;
+
+        // Template fast path: 200 + known content-type + no extra headers.
+        // Header prefix/suffix (incl. the 1-second-cached Date line) are
+        // rebuilt at most once per second; per request it is one prefix
+        // memcpy + digit stores + small suffix/body copies into the cork.
+        if (CHTTP_LIKELY(resp.status_code == 200 && resp.extra_headers.empty())) {
+            const int kind = ct_eq(resp.content_type, "text/plain; charset=utf-8") ? 0
+                           : ct_eq(resp.content_type, "application/json")        ? 1 : -1;
+            if (kind >= 0) {
+                if (kind != w->tmpl_kind || w->tmpl_keep_alive != req.keep_alive ||
+                    w->now_ms - w->tmpl_built_ms >= 1000) {
+                    Http1Builder tb(w->tmpl_prefix, sizeof(w->tmpl_prefix));
+                    tb.write_raw("HTTP/1.1 200 OK\r\n", 17);
+                    tb.write_raw(DateCache::header_line());
+                    tb.write_raw("Content-Type: ", 14);
+                    tb.write_raw(resp.content_type);
+                    tb.write_raw("\r\nContent-Length: ", 18);
+                    w->tmpl_prefix_len   = tb.size();
+                    w->tmpl_suffix_len   = req.keep_alive ? 4 : 23;
+                    if (req.keep_alive) {
+                        std::memcpy(w->tmpl_suffix, "\r\n\r\n", 4);
+                    } else {
+                        std::memcpy(w->tmpl_suffix, "\r\nConnection: close\r\n\r\n", 23);
+                    }
+                    w->tmpl_kind       = kind;
+                    w->tmpl_keep_alive = req.keep_alive;
+                    w->tmpl_built_ms   = w->now_ms;
+                }
+                char numbuf[24];
+                std::size_t numlen = 0;
+                if (body.size() < 10) {
+                    numbuf[0] = static_cast<char>('0' + body.size());
+                    numlen = 1;
+                } else if (body.size() < 100) {
+                    numbuf[0] = static_cast<char>('0' + body.size() / 10);
+                    numbuf[1] = static_cast<char>('0' + body.size() % 10);
+                    numlen = 2;
+                } else {
+                    const auto [p, ec] = std::to_chars(numbuf, numbuf + sizeof(numbuf), body.size());
+                    numlen = static_cast<std::size_t>(p - numbuf);
+                    (void)ec;
+                }
+                const std::size_t est = w->tmpl_prefix_len + numlen + w->tmpl_suffix_len + body.size();
+                if (cork_pos + est <= cork_cap) {
+                    char* dst = w->send_buf.data() + cork_pos;
+                    std::memcpy(dst, w->tmpl_prefix, w->tmpl_prefix_len);
+                    dst += w->tmpl_prefix_len;
+                    copy_bytes(dst, numbuf, numlen);
+                    dst += numlen;
+                    copy_bytes(dst, w->tmpl_suffix, w->tmpl_suffix_len);
+                    dst += w->tmpl_suffix_len;
+                    if (body.size() <= 64) {
+                        copy_bytes(dst, body.data(), body.size());
+                    } else {
+                        std::memcpy(dst, body.data(), body.size());
+                    }
+                    cork_pos += est;
+                    built_fast = true;
+                }
+            }
+        }
+
         const std::size_t est_size = body.size() + 256 + resp.extra_headers.size() * 64;
 
-        if (CHTTP_LIKELY(cork_pos + est_size <= cork_cap)) {
+        if (built_fast) {
+            // Response already corked via the template fast path above.
+        } else if (CHTTP_LIKELY(cork_pos + est_size <= cork_cap)) {
             Http1Builder builder(w->send_buf.data() + cork_pos, cork_cap - cork_pos);
             auto wire = builder.build_response(
                 resp.status_code, resp.content_type, body,

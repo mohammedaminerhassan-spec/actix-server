@@ -9,6 +9,7 @@ option(CHTTP_ENABLE_TLS "Enable OpenSSL TLS 1.3 + ALPN support" ON)
 option(CHTTP_BUILD_TESTS "Build unit and integration tests" ON)
 option(CHTTP_BUILD_BENCHMARKS "Build microbenchmarks" ON)
 option(CHTTP_NATIVE_ARCH "Optimize for host CPU (-march=native)" ON)
+option(CHTTP_ENABLE_LTO "Enable Link-Time Optimization in Release builds" ON)
 
 # ============================================================================
 # simdjson (vendored singleheader)
@@ -56,6 +57,17 @@ add_library(chttp STATIC
 target_include_directories(chttp PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
+
+# LTO in Release: cross-TU inlining (parser/router/builder) for consumers that
+# link chttp. The arena bench CMake also passes -flto (duplicates are harmless).
+if(CHTTP_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(chttp PUBLIC $<$<CONFIG:Release>:-flto>)
+    target_link_options(chttp PUBLIC $<$<CONFIG:Release>:-flto>)
+    target_compile_options(chttp_simdjson PRIVATE $<$<CONFIG:Release>:-flto>)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(chttp_yyjson PRIVATE $<$<CONFIG:Release>:-flto>)
+    endif()
+endif()
 
 target_link_libraries(chttp PUBLIC chttp_simdjson chttp_yyjson)
 

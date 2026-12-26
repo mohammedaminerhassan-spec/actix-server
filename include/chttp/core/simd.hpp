@@ -20,33 +20,55 @@ namespace chttp::simd {
 // Fast SIMD Byte Search (AVX2 -> SSE2 -> memchr fallback)
 // ============================================================================
 [[nodiscard]] CHTTP_FORCE_INLINE const char* find_byte(const char* ptr, std::size_t len, char target) noexcept {
+    std::size_t i = 0;
 #if defined(__AVX2__)
-    const __m256i needle = _mm256_set1_epi8(target);
-    std::size_t i = 0;
-    while (i + 32 <= len) {
-        const __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + i));
-        const int mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, needle));
-        if (mask != 0) {
-            return ptr + i + static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+    if (CHTTP_LIKELY(len >= 32)) {
+        const __m256i needle = _mm256_set1_epi8(target);
+        while (i + 32 <= len) {
+            const __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + i));
+            const int mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, needle));
+            if (mask != 0) {
+                return ptr + i + static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+            }
+            i += 32;
         }
-        i += 32;
     }
-    return static_cast<const char*>(std::memchr(ptr + i, target, len - i));
 #elif defined(__SSE2__) || defined(_M_X64)
-    const __m128i needle = _mm_set1_epi8(target);
-    std::size_t i = 0;
-    while (i + 16 <= len) {
-        const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + i));
-        const int mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, needle));
-        if (mask != 0) {
-            return ptr + i + static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+    if (CHTTP_LIKELY(len >= 16)) {
+        const __m128i needle = _mm_set1_epi8(target);
+        while (i + 16 <= len) {
+            const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + i));
+            const int mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, needle));
+            if (mask != 0) {
+                return ptr + i + static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+            }
+            i += 16;
         }
-        i += 16;
     }
-    return static_cast<const char*>(std::memchr(ptr + i, target, len - i));
 #else
     return static_cast<const char*>(std::memchr(ptr, target, len));
 #endif
+    // SWAR tail / small-input path: HTTP lines are usually <32 B, where a libc
+    // memchr PLT call costs more than 1-3 word-at-a-time probes. The candidate
+    // byte is verified before returning, so SWAR false positives cannot escape.
+    const std::uint64_t broadcast = 0x0101010101010101ULL *
+        static_cast<std::uint64_t>(static_cast<unsigned char>(target));
+    while (i + 8 <= len) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, ptr + i, 8);
+        const std::uint64_t x = v ^ broadcast;
+        const std::uint64_t hits = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+        if (hits != 0) {
+            const std::size_t idx = i + (static_cast<std::size_t>(std::countr_zero(hits)) >> 3);
+            if (ptr[idx] == target) return ptr + idx;
+            break; // false positive: rescan this word scalar-wise below
+        }
+        i += 8;
+    }
+    for (; i < len; ++i) {
+        if (ptr[i] == target) return ptr + i;
+    }
+    return nullptr;
 }
 
 // ============================================================================

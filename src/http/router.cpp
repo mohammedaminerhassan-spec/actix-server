@@ -120,23 +120,27 @@ const RouteHandler* Router::match(HttpMethod method, std::string_view path,
 
     const auto& table = tables_[idx];
 
-    // O(1) zero-allocation transparent static route lookup with safe per-thread hot-route slot
+    // O(1) zero-allocation transparent static route lookup with safe per-thread hot-route slot.
+    // One thread_local struct = one TLS base access instead of one per variable.
     if (CHTTP_LIKELY(!table.static_routes.empty())) {
-        thread_local std::uint64_t       tl_router_id = 0;
-        thread_local HttpMethod          tl_method    = HttpMethod::UNKNOWN;
-        thread_local std::string_view    tl_path{};
-        thread_local const RouteHandler* tl_handler   = nullptr;
+        struct TlCache {
+            std::uint64_t          router_id = 0;
+            HttpMethod             method    = HttpMethod::UNKNOWN;
+            std::string_view       path{};
+            const RouteHandler*    handler   = nullptr;
+        };
+        thread_local TlCache tl;
 
-        if (CHTTP_LIKELY(tl_router_id == id_ && tl_method == method && tl_path == path && tl_handler != nullptr)) {
-            return tl_handler;
+        if (CHTTP_LIKELY(tl.router_id == id_ && tl.method == method && tl.path == path && tl.handler != nullptr)) {
+            return tl.handler;
         }
 
         auto it = table.static_routes.find(path);
         if (it != table.static_routes.end()) {
-            tl_router_id = id_;
-            tl_method    = method;
-            tl_path      = it->first;
-            tl_handler   = &it->second;
+            tl.router_id = id_;
+            tl.method    = method;
+            tl.path      = it->first;
+            tl.handler   = &it->second;
             return &it->second;
         }
     }

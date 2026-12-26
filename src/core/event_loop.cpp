@@ -119,7 +119,20 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
     if (epoll_fd_ < 0) return -1;
     static constexpr int kMaxEvents = 256;
     epoll_event evs[kMaxEvents];
-    const int n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, timeout_ms);
+    int n = 0;
+    // Spin-before-block: after a busy poll, briefly re-check with timeout 0
+    // (a handful of syscalls, ~5 us worst case) before sleeping in epoll_wait.
+    // Closed-loop clients typically send the next request within microseconds
+    // of our reply; catching it here skips the sleep/wakeup latency entirely.
+    // Under load the first non-blocking check succeeds, so it costs nothing.
+    if (timeout_ms > 0 && had_events_) {
+        for (int s = 0; s < 8; ++s) {
+            n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, 0);
+            if (n != 0) break;
+        }
+    }
+    if (n == 0) n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, timeout_ms);
+    had_events_ = n > 0;
     if (n > 0) {
         struct Dispatch { chttp_socket_t fd; std::uint32_t rev; EventCallback cb; void* ud; };
         Dispatch stack_disp[kMaxEvents];

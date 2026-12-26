@@ -34,19 +34,14 @@ public:
         , memory_(nullptr)
         , free_head_(nullptr) {
         if (capacity_ == 0) return;
+        // Lazy slot hand-out: do NOT touch every slot to build a freelist upfront.
+        // Untouched mmap/heap pages cost 0 RSS, so idle RAM stays proportional to
+        // live objects instead of pool capacity (fresh slots come from next_fresh_).
         memory_ = static_cast<std::uint8_t*>(aligned_alloc_bytes(capacity_ * kSlotSize, kSlotAlign));
         if (!memory_) {
             capacity_ = 0;
             return;
         }
-        // Build intrusive freelist in reverse so first pop returns slot 0 (cache friendly)
-        FreeNode* head = nullptr;
-        for (std::size_t i = capacity_; i > 0; --i) {
-            auto* node = reinterpret_cast<FreeNode*>(memory_ + (i - 1) * kSlotSize);
-            node->next = head;
-            head = node;
-        }
-        free_head_ = head;
     }
 
     ~ObjectPool() noexcept {
@@ -62,10 +57,12 @@ public:
         : capacity_(other.capacity_)
         , active_(other.active_)
         , peak_(other.peak_)
+        , next_fresh_(other.next_fresh_)
         , memory_(other.memory_)
         , free_head_(other.free_head_) {
         other.capacity_ = 0;
         other.active_ = 0;
+        other.next_fresh_ = 0;
         other.memory_ = nullptr;
         other.free_head_ = nullptr;
     }
@@ -73,22 +70,35 @@ public:
     // O(1) slot acquisition + in-place construction
     template <typename... Args>
     [[nodiscard]] CHTTP_FORCE_INLINE T* acquire(Args&&... args) noexcept {
-        if (CHTTP_UNLIKELY(!free_head_)) return nullptr;
-        FreeNode* node = free_head_;
-        free_head_ = node->next;
+        void* slot = nullptr;
+        if (CHTTP_LIKELY(free_head_ != nullptr)) {
+            FreeNode* node = free_head_;
+            free_head_ = node->next;
+            slot = node;
+        } else if (CHTTP_LIKELY(next_fresh_ < capacity_)) {
+            slot = memory_ + next_fresh_++ * kSlotSize;
+        } else {
+            return nullptr;
+        }
         ++active_;
         if (active_ > peak_) peak_ = active_;
-        return ::new (static_cast<void*>(node)) T(std::forward<Args>(args)...);
+        return ::new (slot) T(std::forward<Args>(args)...);
     }
 
     // O(1) raw uninitialized slot acquisition
     [[nodiscard]] CHTTP_FORCE_INLINE void* acquire_raw() noexcept {
-        if (CHTTP_UNLIKELY(!free_head_)) return nullptr;
-        FreeNode* node = free_head_;
-        free_head_ = node->next;
+        if (CHTTP_LIKELY(free_head_ != nullptr)) {
+            FreeNode* node = free_head_;
+            free_head_ = node->next;
+            ++active_;
+            if (active_ > peak_) peak_ = active_;
+            return static_cast<void*>(node);
+        }
+        if (CHTTP_UNLIKELY(next_fresh_ >= capacity_)) return nullptr;
+        void* slot = memory_ + next_fresh_++ * kSlotSize;
         ++active_;
         if (active_ > peak_) peak_ = active_;
-        return static_cast<void*>(node);
+        return slot;
     }
 
     // O(1) destruction + slot return to freelist
@@ -127,6 +137,7 @@ private:
     std::size_t   capacity_;
     std::size_t   active_;
     std::size_t   peak_;
+    std::size_t   next_fresh_ = 0; // bump index for never-used slots (lazy RSS)
     std::uint8_t* memory_;
     FreeNode*     free_head_;
 };

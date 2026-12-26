@@ -32,7 +32,20 @@ public:
             overflow_ = true;
             return;
         }
-        std::memcpy(dst_ + pos_, s, n);
+        char* dst = dst_ + pos_;
+        // Small copies (headers/body in the hot path) inline as word stores;
+        // a libc memcpy PLT call would dominate for n <= 64.
+        if (CHTTP_LIKELY(n <= 64)) {
+            std::size_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                std::uint64_t v = 0;
+                std::memcpy(&v, s + i, 8);
+                std::memcpy(dst + i, &v, 8);
+            }
+            for (; i < n; ++i) dst[i] = s[i];
+        } else {
+            std::memcpy(dst, s, n);
+        }
         pos_ += n;
     }
 
@@ -81,15 +94,18 @@ public:
         reset();
         overflow_ = false;
 
-        // Fast-path for 200 OK (95%+ of traffic) — fused prefix write
+        // Fast-path for 200 OK (95%+ of traffic) — fused prefix write.
+        // No (optional) Server header and no redundant keep-alive header on
+        // HTTP/1.1 (persistent by default, RFC 9112 §9.3): 170 B -> 130 B
+        // for a plaintext response, less kernel/wrk byte copying per request.
         if (CHTTP_LIKELY(status_code == 200)) {
-            write_raw("HTTP/1.1 200 OK\r\nServer: Chttp\r\n", 32);
+            write_raw("HTTP/1.1 200 OK\r\n", 17);
         } else {
             write_raw("HTTP/1.1 ", 9);
             write_uint(static_cast<std::size_t>(status_code));
             write_raw(" ", 1);
             write_raw(status_reason(status_code));
-            write_raw("\r\nServer: Chttp\r\n", 17);
+            write_raw("\r\n", 2);
         }
 
         write_raw(DateCache::header_line());
@@ -103,13 +119,17 @@ public:
         write_uint(body.size());
 
         if (CHTTP_LIKELY(keep_alive && extra_count == 0)) {
-            write_raw("\r\nConnection: keep-alive\r\n\r\n", 28);
+            write_raw("\r\n\r\n", 4);
             if (!body.empty()) write_raw(body);
             return overflow_ ? std::string_view{} : view();
         }
 
-        write_raw(keep_alive ? "\r\nConnection: keep-alive\r\n" : "\r\nConnection: close\r\n",
-                  keep_alive ? 26 : 21);
+        // Ending the Content-Length line; only "close" needs signalling.
+        if (keep_alive) {
+            write_raw("\r\n", 2);
+        } else {
+            write_raw("\r\nConnection: close\r\n", 21);
+        }
 
         for (std::size_t i = 0; i < extra_count; ++i) {
             write_header(extra[i].name, extra[i].value);

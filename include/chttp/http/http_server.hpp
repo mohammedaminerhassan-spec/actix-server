@@ -125,14 +125,36 @@ private:
         }
     };
 
+    // Uninitialized aligned buffer: pages stay untouched (0 RSS) until the
+    // first recv/send — std::vector<T>(n) would memset every page at startup.
+    template <typename T>
+    struct RawBuf {
+        T*          data_ = nullptr;
+        std::size_t size_ = 0;
+        RawBuf() noexcept = default;
+        explicit RawBuf(std::size_t n) noexcept
+            : data_(static_cast<T*>(aligned_alloc_bytes(n * sizeof(T), kCacheLineSize))), size_(n) {}
+        ~RawBuf() noexcept { aligned_free_bytes(data_); }
+        RawBuf(const RawBuf&) = delete;
+        RawBuf& operator=(const RawBuf&) = delete;
+        RawBuf(RawBuf&& o) noexcept : data_(o.data_), size_(o.size_) { o.data_ = nullptr; o.size_ = 0; }
+        RawBuf& operator=(RawBuf&& o) noexcept {
+            if (this != &o) { aligned_free_bytes(data_); data_ = o.data_; size_ = o.size_; o.data_ = nullptr; o.size_ = 0; }
+            return *this;
+        }
+        [[nodiscard]] T* data() noexcept { return data_; }
+        [[nodiscard]] const T* data() const noexcept { return data_; }
+        [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    };
+
     struct alignas(kCacheLineSize) Worker {
         HttpServer*            server = nullptr;
         std::size_t            id     = 0;
         TcpSocket              listen_sock; // Per-worker SO_REUSEPORT socket on Linux
         EventLoop              loop;
         ObjectPool<Connection> conn_pool;
-        std::vector<std::uint8_t> recv_buf;
-        std::vector<char>      send_buf;
+        RawBuf<std::uint8_t>   recv_buf;
+        RawBuf<char>           send_buf;
         Arena                  arena;
         ws::BroadcastHub       ws_hub;
         std::thread            thread;
@@ -145,6 +167,31 @@ private:
         std::uint64_t total_bytes_out = 0;
         std::uint64_t ws_messages_in  = 0;
         std::uint64_t ws_messages_out = 0;
+
+        // Per-worker static-route cache: path (<=16 B) as two words — hit path
+        // is ~6 integer compares, no Router call / TLS / hash. Only populated
+        // for param-less (static) matches, so skipping match() loses no params.
+        struct RouteSlot {
+            std::uint64_t       lo      = 0;
+            std::uint64_t       hi      = 0;
+            std::size_t         len     = 0;
+            const RouteHandler* handler = nullptr;
+            HttpMethod          method  = HttpMethod::UNKNOWN;
+            bool                valid   = false;
+        };
+        RouteSlot route_cache[4];
+
+        // Cached 200-response header template (prefix up to Content-Length
+        // digits + suffix after them), rebuilt at most once per second when
+        // the cached Date line rolls over. Per request: prefix memcpy +
+        // 1-2 digit stores + suffix/body copies into the cork buffer.
+        char          tmpl_prefix[160]{};
+        std::size_t   tmpl_prefix_len = 0;
+        char          tmpl_suffix[32]{};
+        std::size_t   tmpl_suffix_len = 0;
+        std::uint64_t tmpl_built_ms   = 0;
+        int           tmpl_kind       = -1; // 0=text/plain, 1=application/json
+        bool          tmpl_keep_alive = false;
 
         Worker(HttpServer* srv, std::size_t worker_id, const ServerConfig& cfg) noexcept
             : server(srv)
