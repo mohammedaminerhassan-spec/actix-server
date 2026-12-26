@@ -46,7 +46,7 @@ struct ServerConfig {
     std::uint64_t ws_ping_interval_ms = 20000;       // Server WS ping keepalive (0 = off); no pong by next ping -> close
     bool          pin_threads      = false;          // Opt-in CPU pinning (best on isolated/dedicated hosts)
     bool          send_date_header = true;           // RFC 9110 Date header; disable for minimal wire (37 B/resp)
-    int           epoll_spin_iters = 8;              // Spin-before-block budget on Linux epoll (0 = block immediately)
+    int           epoll_spin_iters = 32;             // Spin-before-block budget on Linux epoll (0 = block immediately); 32 measured #1 plaintext in arena
     bool          use_io_uring     = false;          // Linux/liburing: batched-recv io_uring backend (opt-in; epoll default)
 };
 
