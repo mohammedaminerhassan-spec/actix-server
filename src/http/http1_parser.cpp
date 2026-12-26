@@ -10,6 +10,13 @@ namespace chttp {
 namespace {
 
 CHTTP_FORCE_INLINE std::string_view trim_ows(std::string_view sv) noexcept {
+    if (CHTTP_LIKELY(!sv.empty() && sv.front() == ' ')) {
+        sv.remove_prefix(1);
+        if (CHTTP_LIKELY(sv.empty() || (sv.front() != ' ' && sv.front() != '\t' &&
+                                        sv.back() != ' ' && sv.back() != '\t'))) {
+            return sv;
+        }
+    }
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
     while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
     return sv;
@@ -18,13 +25,24 @@ CHTTP_FORCE_INLINE std::string_view trim_ows(std::string_view sv) noexcept {
 CHTTP_FORCE_INLINE bool has_invalid_header_name_char(std::string_view name) noexcept {
     for (char ch : name) {
         const auto c = static_cast<unsigned char>(ch);
-        if (CHTTP_UNLIKELY(c <= 0x20 || c >= 0x7F || ch == ':')) return true;
+        // `:` is impossible inside `name` (split at first colon by find_char_fast).
+        if (CHTTP_UNLIKELY(c <= 0x20 || c >= 0x7F)) return true;
     }
     return false;
 }
 
-CHTTP_FORCE_INLINE bool has_bare_cr(std::string_view sv) noexcept {
-    return simd::find_byte(sv.data(), sv.size(), '\r') != nullptr;
+CHTTP_FORCE_INLINE bool is_host_colon(const char* p) noexcept {
+    if constexpr (std::endian::native == std::endian::little) {
+        std::uint32_t w = 0;
+        std::memcpy(&w, p, 4);
+        return (w | 0x20202020u) == 0x74736F68u && p[4] == ':'; // "host:"
+    } else {
+        return ((static_cast<unsigned char>(p[0]) | 0x20u) == 'h') &&
+               ((static_cast<unsigned char>(p[1]) | 0x20u) == 'o') &&
+               ((static_cast<unsigned char>(p[2]) | 0x20u) == 's') &&
+               ((static_cast<unsigned char>(p[3]) | 0x20u) == 't') &&
+               p[4] == ':';
+    }
 }
 
 CHTTP_FORCE_INLINE const char* find_cr_fast(const char* p, const char* end) noexcept {
@@ -219,14 +237,25 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
         if (CHTTP_UNLIKELY(nl + 1 >= end)) return ParseResult::Incomplete;
         if (CHTTP_UNLIKELY(nl[1] != '\n')) return ParseResult::Error;
 
+        // Ultra-fast path for "Host: ..." (present in virtually every HTTP/1.1 request).
+        // `nl` is the first '\r' from `p`, so the header value is guaranteed CR-free.
+        if (CHTTP_LIKELY(nl - p >= 5 && is_host_colon(p))) {
+            const std::string_view value = trim_ows({p + 5, static_cast<std::size_t>(nl - (p + 5))});
+            if (CHTTP_UNLIKELY(!out.headers.push_back(Header{{p, 4}, value}))) {
+                return ParseResult::Error;
+            }
+            has_host = true;
+            p = nl + 2;
+            continue;
+        }
+
         const char* colon = find_char_fast(p, nl, ':');
         if (CHTTP_UNLIKELY(!colon)) return ParseResult::Error;
 
         const std::string_view name(p, static_cast<std::size_t>(colon - p));
         if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
-        const std::string_view raw_val(colon + 1, static_cast<std::size_t>(nl - (colon + 1)));
-        if (CHTTP_UNLIKELY(has_bare_cr(raw_val))) return ParseResult::Error;
-        const std::string_view value = trim_ows(raw_val);
+        // `nl` is the first '\r' from `p`, so the value cannot contain '\r'.
+        const std::string_view value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
 
         if (CHTTP_UNLIKELY(!out.headers.push_back(Header{name, value}))) {
             return ParseResult::Error; // Reject header flood (> kMaxHeaders)
@@ -374,9 +403,8 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
 
         const std::string_view name(p, static_cast<std::size_t>(colon - p));
         if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
-        const std::string_view raw_val(colon + 1, static_cast<std::size_t>(nl - (colon + 1)));
-        if (CHTTP_UNLIKELY(has_bare_cr(raw_val))) return ParseResult::Error;
-        const std::string_view value = trim_ows(raw_val);
+        // `nl` is the first '\r' from `p`, so the value cannot contain '\r'.
+        const std::string_view value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
 
         if (CHTTP_UNLIKELY(!out.headers.push_back(Header{name, value}))) {
             return ParseResult::Error;

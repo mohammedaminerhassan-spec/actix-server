@@ -132,6 +132,7 @@ private:
         bool                   ws_awaiting_pong = false;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
         bool                   uring_poll_pending = false;
+        bool                   uring_send_pending = false; // an IORING_OP_SEND SQE is in flight for this conn
         bool                   uring_deferred     = false; // closed, slot released when uring_ops hits 0
         bool                   uring_in_wait      = false; // present in UringState::wait_recv queue
 #endif
@@ -173,15 +174,27 @@ private:
     // lazily-touched slab: untouched slices cost 0 RSS, so peak memory grows
     // only with actually-outstanding receives (max 256 x 4 KB per worker).
     struct UringState {
+        struct TxOp {
+            Connection* conn = nullptr;
+            std::size_t off  = 0;
+            std::size_t len  = 0;
+        };
+
         io_uring              ring{};
         bool                  initialized     = false;
         bool                  accept_pending  = false;
         bool                  timeout_pending = false;
         static constexpr int  kSliceSize      = 4096;
         static constexpr int  kSliceCount     = 256;
-        std::uint8_t*         slices          = nullptr; // kSliceCount * kSliceSize slab
+        static constexpr int  kTxSliceSize    = 4096;
+        static constexpr int  kTxSliceCount   = 256;
+        std::uint8_t*         slices          = nullptr; // lazily-touched recv slab
+        std::uint8_t*         tx_slices       = nullptr; // lazily-touched send slab
         int                   free_slices[kSliceCount]{};
         int                   free_count      = 0;
+        int                   free_tx[kTxSliceCount]{};
+        int                   free_tx_count   = 0;
+        TxOp                  tx_ops[kTxSliceCount]{};
         struct __kernel_timespec timeout_ts{0, 50 * 1000 * 1000}; // 50 ms tick wakeup
         std::vector<Connection*> wait_recv; // FIFO queue of conns waiting for a free slice
         std::size_t              wait_head = 0;
@@ -194,6 +207,10 @@ private:
             if (slices) {
                 aligned_free_bytes(slices);
                 slices = nullptr;
+            }
+            if (tx_slices) {
+                aligned_free_bytes(tx_slices);
+                tx_slices = nullptr;
             }
         }
     };
@@ -245,9 +262,14 @@ private:
         std::size_t      tmpl_prefix_len = 0;
         char             tmpl_suffix[32]{};
         std::size_t      tmpl_suffix_len = 0;
-        std::int64_t     tmpl_date_sec   = -1;
-        int              tmpl_kind       = -1; // 0=text/plain, 1=application/json
-        bool             tmpl_keep_alive = false;
+        // Complete cached header (prefix + digits + "\r\n\r\n") for repeated
+        // body lengths: turns each hot response into 1 AVX2 copy + 1 body copy.
+        alignas(32) char tmpl_full_hdr[160]{};
+        std::size_t      tmpl_full_len      = 0;
+        std::size_t      tmpl_full_body_len = static_cast<std::size_t>(-1);
+        std::int64_t     tmpl_date_sec      = -1;
+        int              tmpl_kind          = -1; // 0=text/plain, 1=application/json
+        bool             tmpl_keep_alive    = false;
 
         Worker(HttpServer* srv, std::size_t worker_id, const ServerConfig& cfg) noexcept
             : server(srv)
@@ -277,6 +299,7 @@ private:
     bool init_uring(Worker* w) noexcept;
     void uring_loop(Worker* w) noexcept;
     void uring_submit_recv(Worker* w, Connection* conn) noexcept;
+    bool uring_submit_send(Worker* w, Connection* conn, const void* data, std::size_t len) noexcept;
     void uring_submit_poll(Worker* w, Connection* conn) noexcept;
     void maybe_release_deferred(Worker* w, Connection* conn) noexcept;
 #endif

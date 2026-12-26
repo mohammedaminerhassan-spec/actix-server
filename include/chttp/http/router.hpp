@@ -22,12 +22,18 @@ struct Response {
     inline static constexpr const char kCtAppJson[]   = "application/json";
     inline static constexpr const char kCtTextHtml[]  = "text/html; charset=utf-8";
 
-    int              status_code  = 200;
-    std::uint8_t     ct_kind_     = 0; // 0=text/plain, 1=application/json, 255=other
-    const char*      ct_ptr_      = kCtTextPlain;
-    std::string_view content_type = kCtTextPlain;
+    // Zero-copy direct-to-send_buf writer callback (used by json_write).
+    // Set out_len to written byte count; leave out_len > cap on overflow.
+    using BodyWriteFn = void (*)(void* ctx, char* dst, std::size_t cap, std::size_t& out_len) noexcept;
+
+    int              status_code     = 200;
+    std::uint8_t     ct_kind_        = 0; // 0=text/plain, 1=application/json, 255=other
+    const char*      ct_ptr_         = kCtTextPlain;
+    std::string_view content_type    = kCtTextPlain;
     std::string_view body_view{};
     std::string      body_owned{};
+    BodyWriteFn      body_writer     = nullptr;
+    void*            body_writer_ctx = nullptr;
     HeaderList       extra_headers;
     // Explicit Content-Length instead of body.size() (e.g. HEAD responses
     // from serve_static: header carries the file size, body stays empty).
@@ -41,6 +47,8 @@ struct Response {
         ct_kind_ = 0;
         body_view = {};
         body_owned.clear();
+        body_writer = nullptr;
+        body_writer_ctx = nullptr;
         extra_headers.clear();
         content_length_override.reset();
     }
@@ -52,6 +60,8 @@ struct Response {
         ct_kind_ = 0;
         body_view = s;
         body_owned.clear();
+        body_writer = nullptr;
+        body_writer_ctx = nullptr;
         content_length_override.reset();
     }
 
@@ -62,6 +72,21 @@ struct Response {
         ct_kind_ = 1;
         body_view = s;
         body_owned.clear();
+        body_writer = nullptr;
+        body_writer_ctx = nullptr;
+        content_length_override.reset();
+    }
+
+    // Stream JSON directly into the worker's cork/send buffer (zero intermediate copy!).
+    CHTTP_FORCE_INLINE void json_write(BodyWriteFn fn, void* ctx = nullptr, int code = 200) noexcept {
+        status_code = code;
+        content_type = kCtAppJson;
+        ct_ptr_ = kCtAppJson;
+        ct_kind_ = 1;
+        body_view = {};
+        body_owned.clear();
+        body_writer = fn;
+        body_writer_ctx = ctx;
         content_length_override.reset();
     }
 
@@ -72,6 +97,8 @@ struct Response {
         ct_kind_ = 1;
         body_owned = std::move(s);
         body_view = body_owned;
+        body_writer = nullptr;
+        body_writer_ctx = nullptr;
         content_length_override.reset();
     }
 
@@ -82,6 +109,8 @@ struct Response {
         ct_kind_ = 255;
         body_view = s;
         body_owned.clear();
+        body_writer = nullptr;
+        body_writer_ctx = nullptr;
         content_length_override.reset();
     }
 

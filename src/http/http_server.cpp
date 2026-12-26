@@ -79,6 +79,45 @@ CHTTP_FORCE_INLINE void add_relaxed(std::atomic<std::uint64_t>& ctr, std::uint64
     ctr.store(ctr.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
 }
 
+// Overlapping-word inline copy for short bodies (0..64 B): zero byte loop for >=8 B.
+CHTTP_FORCE_INLINE void copy_small(char* dst, const char* src, std::size_t n) noexcept {
+    if (n <= 8) {
+        if (n >= 4) {
+            std::uint32_t a = 0, b = 0;
+            std::memcpy(&a, src, 4);
+            std::memcpy(&b, src + n - 4, 4);
+            std::memcpy(dst, &a, 4);
+            std::memcpy(dst + n - 4, &b, 4);
+        } else if (n > 0) {
+            dst[0] = src[0];
+            if (n >= 2) dst[1] = src[1];
+            if (n == 3) dst[2] = src[2];
+        }
+        return;
+    }
+    if (n <= 16) {
+        std::uint64_t a = 0, b = 0;
+        std::memcpy(&a, src, 8);
+        std::memcpy(&b, src + n - 8, 8);
+        std::memcpy(dst, &a, 8);
+        std::memcpy(dst + n - 8, &b, 8);
+        return;
+    }
+    if (n <= 32) {
+        std::uint64_t a = 0, b = 0, c = 0, d = 0;
+        std::memcpy(&a, src, 8);
+        std::memcpy(&b, src + 8, 8);
+        std::memcpy(&c, src + n - 16, 8);
+        std::memcpy(&d, src + n - 8, 8);
+        std::memcpy(dst, &a, 8);
+        std::memcpy(dst + 8, &b, 8);
+        std::memcpy(dst + n - 16, &c, 8);
+        std::memcpy(dst + n - 8, &d, 8);
+        return;
+    }
+    std::memcpy(dst, src, n);
+}
+
 // Fast copy for Worker::tmpl_prefix (160 B buffer, len <= 128).
 // Caller ensures dst has at least 128 writable bytes when using the AVX2 path.
 CHTTP_FORCE_INLINE void copy_prefix_fast(char* dst, const char* src, std::size_t n) noexcept {
@@ -496,6 +535,21 @@ bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::siz
     if (len == 0) return true;
     Worker* w = conn->worker;
 
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+    // Preserve strict TCP byte order: if an IORING_OP_SEND is already in flight
+    // (or backpressure data is queued), append to pending_tx and drain on completion.
+    if (w->uring_mode && conn->uring_send_pending) {
+        if (!conn->pending_tx) conn->pending_tx = new (std::nothrow) std::string();
+        if (CHTTP_UNLIKELY(!conn->pending_tx ||
+                           conn->pending_tx->size() - conn->tx_offset + len > cfg_.max_pending_tx)) {
+            conn->state = ConnState::Closing;
+            return false;
+        }
+        conn->pending_tx->append(static_cast<const char*>(data), len);
+        return true;
+    }
+#endif
+
     // If there is already queued backpressure data, append to pending_tx
     if (CHTTP_UNLIKELY(conn->pending_tx != nullptr && !conn->pending_tx->empty())) {
         if (CHTTP_UNLIKELY(conn->pending_tx->size() - conn->tx_offset + len > cfg_.max_pending_tx)) {
@@ -505,6 +559,16 @@ bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::siz
         conn->pending_tx->append(static_cast<const char*>(data), len);
         return true;
     }
+
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+    // Batched io_uring send fast path: copies into a lazily-touched slab slice
+    // and rides the same io_uring_enter as recv/accept/timeout (zero extra syscall!).
+    if (w->uring_mode && conn->tls == nullptr && !conn->uring_deferred &&
+        len <= static_cast<std::size_t>(UringState::kTxSliceSize)) {
+        if (uring_submit_send(w, conn, data, len)) return true;
+        // Fall through to synchronous send if tx slab or SQ is momentarily exhausted.
+    }
+#endif
 
     // Fast path: direct non-blocking send with ZERO allocation!
     const auto* ptr = static_cast<const std::uint8_t*>(data);
@@ -568,6 +632,9 @@ bool HttpServer::write_or_queue(Connection* conn, const void* data, std::size_t 
 
 void HttpServer::flush_pending(Connection* conn) noexcept {
     if (!conn->pending_tx || conn->pending_tx->empty()) return;
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+    if (conn->worker->uring_mode && conn->uring_send_pending) return;
+#endif
     Worker* w = conn->worker;
     const auto* base = reinterpret_cast<const std::uint8_t*>(conn->pending_tx->data());
     const std::size_t total = conn->pending_tx->size();
@@ -840,6 +907,17 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
 
         // HEAD: Content-Length announces the would-be body size, no body sent.
         const bool head_request = req.method == HttpMethod::HEAD;
+        // Materialize direct body_writer into arena only on fallback paths (HEAD / non-200 / extra headers).
+        if (CHTTP_UNLIKELY(resp.body_writer != nullptr &&
+                           (head_request || resp.status_code != 200 || !resp.extra_headers.empty() ||
+                            resp.content_length_override.has_value()))) {
+            const std::size_t wcap = w->arena.remaining() > 0 ? w->arena.remaining() : 4096;
+            char* wbuf = w->arena.alloc_chars(wcap);
+            std::size_t wlen = 0;
+            resp.body_writer(resp.body_writer_ctx, wbuf, wcap, wlen);
+            if (wbuf && wlen <= wcap) resp.body_view = {wbuf, wlen};
+            resp.body_writer = nullptr;
+        }
         const std::string_view full_body = resp.body();
         const std::string_view body = head_request ? std::string_view{} : full_body;
         const std::optional<std::size_t> cl_override =
@@ -876,39 +954,123 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     } else {
                         std::memcpy(w->tmpl_suffix, "\r\nConnection: close\r\n\r\n", 23);
                     }
-                    w->tmpl_kind       = kind;
-                    w->tmpl_keep_alive = req.keep_alive;
-                    w->tmpl_date_sec   = date_sec;
+                    w->tmpl_kind          = kind;
+                    w->tmpl_keep_alive    = req.keep_alive;
+                    w->tmpl_date_sec      = date_sec;
+                    w->tmpl_full_body_len = static_cast<std::size_t>(-1);
                 }
-                const std::size_t blen = body.size();
-                const std::size_t max_est = w->tmpl_prefix_len + 24 + w->tmpl_suffix_len + blen;
-                if (CHTTP_LIKELY(cork_pos + max_est <= cork_cap && cork_pos + 128 <= cork_cap)) {
-                    char* dst = w->send_buf.data() + cork_pos;
-                    copy_prefix_fast(dst, w->tmpl_prefix, w->tmpl_prefix_len);
-                    dst += w->tmpl_prefix_len;
-                    if (CHTTP_LIKELY(blen < 100)) {
-                        if (blen < 10) {
-                            *dst++ = static_cast<char>('0' + blen);
+                if (CHTTP_UNLIKELY(resp.body_writer != nullptr)) {
+                    // Zero-copy direct-to-send_buf writer (e.g. JsonWriter straight into cork buffer).
+                    const std::size_t hdr_base = w->tmpl_prefix_len + 2 + w->tmpl_suffix_len;
+                    if (cork_pos + hdr_base + 128 > cork_cap && cork_pos > 0) {
+                        write_or_queue(conn, w->send_buf.data(), cork_pos);
+                        cork_pos = 0;
+                    }
+                    if (cork_pos + hdr_base + 128 <= cork_cap) {
+                        char* base = w->send_buf.data() + cork_pos;
+                        copy_prefix_fast(base, w->tmpl_prefix, w->tmpl_prefix_len);
+                        char* len_dst = base + w->tmpl_prefix_len;
+                        char* suf_dst = len_dst + 2;
+                        if (CHTTP_LIKELY(w->tmpl_suffix_len == 4)) {
+                            std::memcpy(suf_dst, "\r\n\r\n", 4);
                         } else {
-                            const std::size_t q = blen / 10;
-                            dst[0] = static_cast<char>('0' + q);
-                            dst[1] = static_cast<char>('0' + (blen - q * 10));
-                            dst += 2;
+                            copy_bytes(suf_dst, w->tmpl_suffix, w->tmpl_suffix_len);
                         }
-                    } else {
-                        const auto [p, ec] = std::to_chars(dst, dst + 24, blen);
-                        dst = p;
-                        (void)ec;
+                        char* body_dst = suf_dst + w->tmpl_suffix_len;
+                        const std::size_t body_cap = cork_cap - (cork_pos + hdr_base);
+                        std::size_t blen = 0;
+                        resp.body_writer(resp.body_writer_ctx, body_dst, body_cap, blen);
+                        if (CHTTP_LIKELY(blen <= body_cap)) {
+                            if (CHTTP_LIKELY(blen >= 10 && blen < 100)) {
+                                // Common small JSON payload (10..99 B): patch 2 digits in place, zero shift!
+                                const std::size_t q = blen / 10;
+                                len_dst[0] = static_cast<char>('0' + q);
+                                len_dst[1] = static_cast<char>('0' + (blen - q * 10));
+                                cork_pos += hdr_base + blen;
+                                built_fast = true;
+                            } else if (blen < 10) {
+                                len_dst[0] = static_cast<char>('0' + blen);
+                                std::memmove(len_dst + 1, suf_dst, w->tmpl_suffix_len + blen);
+                                cork_pos += w->tmpl_prefix_len + 1 + w->tmpl_suffix_len + blen;
+                                built_fast = true;
+                            } else {
+                                char numbuf[24];
+                                const auto [np, ec] = std::to_chars(numbuf, numbuf + sizeof(numbuf), blen);
+                                (void)ec;
+                                const std::size_t numlen = static_cast<std::size_t>(np - numbuf);
+                                const std::size_t shift = numlen - 2;
+                                if (cork_pos + hdr_base + blen + shift <= cork_cap) {
+                                    std::memmove(suf_dst + shift, suf_dst, w->tmpl_suffix_len + blen);
+                                    copy_bytes(len_dst, numbuf, numlen);
+                                    cork_pos += hdr_base + blen + shift;
+                                    built_fast = true;
+                                }
+                            }
+                        }
                     }
-                    copy_bytes(dst, w->tmpl_suffix, w->tmpl_suffix_len);
-                    dst += w->tmpl_suffix_len;
-                    if (blen <= 64) {
-                        copy_bytes(dst, body.data(), blen);
-                    } else {
-                        std::memcpy(dst, body.data(), blen);
+                    if (!built_fast) {
+                        resp.body_view = {};
+                        resp.status_code = 500;
+                        resp.body_writer = nullptr;
                     }
-                    cork_pos = static_cast<std::size_t>((dst + blen) - w->send_buf.data());
-                    built_fast = true;
+                } else {
+                    const std::size_t blen = body.size();
+                    if (CHTTP_LIKELY(blen == w->tmpl_full_body_len &&
+                                     cork_pos + w->tmpl_full_len + blen <= cork_cap &&
+                                     cork_pos + 128 <= cork_cap)) {
+                        // Ultra-hot path: 1 AVX2 header copy + 1 inline body copy (0 digit formatting!).
+                        char* dst = w->send_buf.data() + cork_pos;
+                        copy_prefix_fast(dst, w->tmpl_full_hdr, w->tmpl_full_len);
+                        dst += w->tmpl_full_len;
+                        if (CHTTP_LIKELY(blen <= 64)) {
+                            copy_small(dst, body.data(), blen);
+                        } else {
+                            std::memcpy(dst, body.data(), blen);
+                        }
+                        cork_pos += w->tmpl_full_len + blen;
+                        built_fast = true;
+                    } else {
+                        const std::size_t max_est = w->tmpl_prefix_len + 24 + w->tmpl_suffix_len + blen;
+                        if (CHTTP_LIKELY(cork_pos + max_est <= cork_cap && cork_pos + 128 <= cork_cap)) {
+                            char* dst = w->send_buf.data() + cork_pos;
+                            copy_prefix_fast(dst, w->tmpl_prefix, w->tmpl_prefix_len);
+                            dst += w->tmpl_prefix_len;
+                            if (CHTTP_LIKELY(blen < 100)) {
+                                if (blen < 10) {
+                                    *dst++ = static_cast<char>('0' + blen);
+                                } else {
+                                    const std::size_t q = blen / 10;
+                                    dst[0] = static_cast<char>('0' + q);
+                                    dst[1] = static_cast<char>('0' + (blen - q * 10));
+                                    dst += 2;
+                                }
+                            } else {
+                                const auto [p, ec] = std::to_chars(dst, dst + 24, blen);
+                                dst = p;
+                                (void)ec;
+                            }
+                            if (CHTTP_LIKELY(w->tmpl_suffix_len == 4)) {
+                                std::memcpy(dst, "\r\n\r\n", 4);
+                                dst += 4;
+                            } else {
+                                copy_bytes(dst, w->tmpl_suffix, w->tmpl_suffix_len);
+                                dst += w->tmpl_suffix_len;
+                            }
+                            const std::size_t hdr_len = static_cast<std::size_t>(dst - (w->send_buf.data() + cork_pos));
+                            if (CHTTP_LIKELY(hdr_len <= sizeof(w->tmpl_full_hdr))) {
+                                std::memcpy(w->tmpl_full_hdr, w->send_buf.data() + cork_pos, hdr_len);
+                                w->tmpl_full_len      = hdr_len;
+                                w->tmpl_full_body_len = blen;
+                            }
+                            if (CHTTP_LIKELY(blen <= 64)) {
+                                copy_small(dst, body.data(), blen);
+                            } else {
+                                std::memcpy(dst, body.data(), blen);
+                            }
+                            cork_pos += hdr_len + blen;
+                            built_fast = true;
+                        }
+                    }
                 }
             }
         }
@@ -1153,26 +1315,52 @@ void HttpServer::close_conn(Connection* conn) noexcept {
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
 
 // ============================================================================
-// io_uring backend: batched receives across connections with ONE
-// io_uring_enter per batch (vs one recv syscall per connection under epoll).
-// Sends stay on the existing synchronous write path; write-readiness waits
-// use IORING_OP_POLL_ADD. Any setup failure falls back to the epoll loop.
+// io_uring backend: batched receives AND sends across connections with ONE
+// io_uring_enter per batch (vs ~2 syscalls/req under epoll).
+// TLS and oversized writes fall back cleanly to synchronous send while
+// keeping strict TCP byte ordering. Any setup failure falls back to epoll.
 // ============================================================================
 
 bool HttpServer::init_uring(Worker* w) noexcept {
+    static_assert(alignof(Connection) >= 8, "io_uring user_data uses low 3 tag bits");
     if (w->uring) return w->uring_mode;
     auto u = std::make_unique<UringState>();
-    if (::io_uring_queue_init(512, &u->ring, 0) != 0) return false;
+    if (::io_uring_queue_init(1024, &u->ring, 0) != 0 &&
+        ::io_uring_queue_init(512, &u->ring, 0) != 0) {
+        return false;
+    }
     u->slices = static_cast<std::uint8_t*>(
         aligned_alloc_bytes(static_cast<std::size_t>(UringState::kSliceCount) * UringState::kSliceSize, kCacheLineSize));
-    if (!u->slices) {
+    u->tx_slices = static_cast<std::uint8_t*>(
+        aligned_alloc_bytes(static_cast<std::size_t>(UringState::kTxSliceCount) * UringState::kTxSliceSize, kCacheLineSize));
+    if (!u->slices || !u->tx_slices) {
         ::io_uring_queue_exit(&u->ring);
+        if (u->slices) { aligned_free_bytes(u->slices); u->slices = nullptr; }
+        if (u->tx_slices) { aligned_free_bytes(u->tx_slices); u->tx_slices = nullptr; }
         return false;
     }
     for (int i = UringState::kSliceCount - 1; i >= 0; --i) u->free_slices[u->free_count++] = i;
+    for (int i = UringState::kTxSliceCount - 1; i >= 0; --i) u->free_tx[u->free_tx_count++] = i;
     u->initialized = true;
     w->uring = std::move(u);
     w->uring_mode = true;
+    return true;
+}
+
+bool HttpServer::uring_submit_send(Worker* w, Connection* conn, const void* data, std::size_t len) noexcept {
+    UringState& u = *w->uring;
+    if (CHTTP_UNLIKELY(u.free_tx_count == 0)) return false;
+    io_uring_sqe* sqe = ::io_uring_get_sqe(&u.ring);
+    if (CHTTP_UNLIKELY(!sqe)) return false;
+    const int slot = u.free_tx[--u.free_tx_count];
+    std::uint8_t* dst = u.tx_slices + static_cast<std::size_t>(slot) * UringState::kTxSliceSize;
+    std::memcpy(dst, data, len);
+    u.tx_ops[slot] = UringState::TxOp{conn, 0, len};
+    ::io_uring_prep_send(sqe, conn->sock.native_handle(), dst, len, MSG_NOSIGNAL);
+    // slot+1: slot 0 would encode ud==2, colliding with the timeout sentinel.
+    ::io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(((static_cast<std::uintptr_t>(slot) + 1) << 3) | 2u));
+    conn->uring_send_pending = true;
+    ++conn->uring_ops;
     return true;
 }
 
@@ -1280,30 +1468,41 @@ void HttpServer::uring_loop(Worker* w) noexcept {
         }
     };
 
+    auto can_close_now = [](Connection* c) noexcept {
+        return !c->uring_send_pending && (!c->pending_tx || c->pending_tx->empty());
+    };
     bool had_events = false;
     while (running_.load(std::memory_order_acquire)) {
         submit_accept();
         submit_timeout();
         drain_wait_recv();
-        ::io_uring_submit(&ring);
 
         struct io_uring_cqe* cqe = nullptr;
-        int rc = ::io_uring_peek_cqe(&ring, &cqe);
-        if (rc != 0) {
-            if (had_events && cfg_.epoll_spin_iters > 0) {
-                for (int s = 0; s < cfg_.epoll_spin_iters; ++s) {
-                    if (::io_uring_peek_cqe(&ring, &cqe) == 0) break;
-                    ::sched_yield();
+        if (!had_events && ::io_uring_sq_ready(&ring) > 0) {
+            // Submit queued ops AND wait in one single io_uring_enter syscall.
+            if (::io_uring_submit_and_wait(&ring, 1) < 0) continue;
+            if (::io_uring_peek_cqe(&ring, &cqe) != 0) continue;
+        } else {
+            // Always flush queued sends/recvs before peeking or spinning.
+            ::io_uring_submit(&ring);
+            int rc = ::io_uring_peek_cqe(&ring, &cqe);
+            if (rc != 0) {
+                if (had_events && cfg_.epoll_spin_iters > 0) {
+                    for (int s = 0; s < cfg_.epoll_spin_iters; ++s) {
+                        if (::io_uring_peek_cqe(&ring, &cqe) == 0) break;
+                        ::sched_yield();
+                    }
                 }
+                if (!cqe && ::io_uring_wait_cqe_nr(&ring, &cqe, 1) != 0) continue;
             }
-            if (!cqe && ::io_uring_wait_cqe_nr(&ring, &cqe, 1) != 0) continue;
         }
 
         int data_cqes = 0;
         while (cqe != nullptr) {
             void* ud = ::io_uring_cqe_get_data(cqe);
+            const auto ud_val = reinterpret_cast<std::uintptr_t>(ud);
             const int res = cqe->res;
-            if (ud == reinterpret_cast<void*>(static_cast<std::uintptr_t>(1))) {
+            if (ud_val == 1u) {
                 u.accept_pending = false;
                 if (res >= 0) {
                     bool exhausted = false;
@@ -1326,15 +1525,80 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                         }
                     }
                 }
-            } else if (ud == reinterpret_cast<void*>(static_cast<std::uintptr_t>(2))) {
+            } else if (ud_val == 2u) {
                 u.timeout_pending = false;
-            } else if ((reinterpret_cast<std::uintptr_t>(ud) & 1u) != 0) {
-                Connection* conn = reinterpret_cast<Connection*>(
-                    reinterpret_cast<std::uintptr_t>(ud) & ~static_cast<std::uintptr_t>(1));
+            } else if ((ud_val & 7u) == 2u && (ud_val >> 3) >= 1 &&
+                       (ud_val >> 3) <= static_cast<std::uintptr_t>(UringState::kTxSliceCount)) {
+                // Batched IORING_OP_SEND completion (slot encoded as slot+1).
+                const int slot = static_cast<int>(ud_val >> 3) - 1;
+                UringState::TxOp& op = u.tx_ops[slot];
+                Connection* conn = op.conn;
+                --conn->uring_ops;
+                conn->uring_send_pending = false;
+                if (conn->uring_deferred) {
+                    op.conn = nullptr;
+                    u.free_tx[u.free_tx_count++] = slot;
+                    maybe_release_deferred(w, conn);
+                } else if (res > 0) {
+                    add_relaxed(w->total_bytes_out, static_cast<std::uint64_t>(res));
+                    const std::size_t nsent = static_cast<std::size_t>(res);
+                    if (CHTTP_UNLIKELY(nsent < op.len)) {
+                        // Partial send: re-submit the remaining bytes from the same slice.
+                        op.off += nsent;
+                        op.len -= nsent;
+                        io_uring_sqe* sqe = ::io_uring_get_sqe(&ring);
+                        if (sqe) {
+                            std::uint8_t* ptr = u.tx_slices +
+                                static_cast<std::size_t>(slot) * UringState::kTxSliceSize + op.off;
+                            ::io_uring_prep_send(sqe, conn->sock.native_handle(), ptr, op.len, MSG_NOSIGNAL);
+                            ::io_uring_sqe_set_data(sqe, ud);
+                            conn->uring_send_pending = true;
+                            ++conn->uring_ops;
+                        } else {
+                            // Fallback: prepend unsent tail to pending_tx and arm POLLOUT.
+                            const char* ptr = reinterpret_cast<const char*>(
+                                u.tx_slices + static_cast<std::size_t>(slot) * UringState::kTxSliceSize + op.off);
+                            if (!conn->pending_tx) conn->pending_tx = new (std::nothrow) std::string(ptr, op.len);
+                            else conn->pending_tx->insert(conn->tx_offset, ptr, op.len);
+                            op.conn = nullptr;
+                            u.free_tx[u.free_tx_count++] = slot;
+                            if (CHTTP_UNLIKELY(!conn->pending_tx)) { conn->state = ConnState::Closing; close_conn(conn); }
+                            else conn_want_write(conn);
+                        }
+                    } else {
+                        op.conn = nullptr;
+                        u.free_tx[u.free_tx_count++] = slot;
+                        if (CHTTP_UNLIKELY(conn->pending_tx && !conn->pending_tx->empty())) {
+                            flush_pending(conn);
+                        }
+                        if (conn->state == ConnState::Closing && can_close_now(conn)) {
+                            close_conn(conn);
+                        }
+                    }
+                } else if (res == -EAGAIN) {
+                    const char* ptr = reinterpret_cast<const char*>(
+                        u.tx_slices + static_cast<std::size_t>(slot) * UringState::kTxSliceSize + op.off);
+                    if (!conn->pending_tx) conn->pending_tx = new (std::nothrow) std::string(ptr, op.len);
+                    else conn->pending_tx->insert(conn->tx_offset, ptr, op.len);
+                    op.conn = nullptr;
+                    u.free_tx[u.free_tx_count++] = slot;
+                    if (CHTTP_UNLIKELY(!conn->pending_tx)) { conn->state = ConnState::Closing; close_conn(conn); }
+                    else conn_want_write(conn);
+                } else {
+                    op.conn = nullptr;
+                    u.free_tx[u.free_tx_count++] = slot;
+                    conn->state = ConnState::Closing;
+                    close_conn(conn);
+                }
+            } else if ((ud_val & 7u) == 1u) {
+                Connection* conn = reinterpret_cast<Connection*>(ud_val & ~static_cast<std::uintptr_t>(7));
                 --conn->uring_ops;
                 conn->uring_poll_pending = false;
                 if (conn->uring_deferred) maybe_release_deferred(w, conn);
-                else flush_pending(conn);
+                else {
+                    flush_pending(conn);
+                    if (conn->state == ConnState::Closing && can_close_now(conn)) close_conn(conn);
+                }
             } else {
                 Connection* conn = static_cast<Connection*>(ud);
                 --conn->uring_ops;
@@ -1362,8 +1626,8 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                     recycle_slice(conn);
                     if (closing || conn->state == ConnState::Closing) {
                         conn->state = ConnState::Closing;
-                        if (!conn->pending_tx || conn->pending_tx->empty()) close_conn(conn);
-                        else conn_want_write(conn);
+                        if (can_close_now(conn)) close_conn(conn);
+                        else if (!conn->uring_send_pending) conn_want_write(conn);
                     } else if (u.wait_head < u.wait_recv.size()) {
                         // Fair FIFO: do not starve queued connections behind active ones.
                         enqueue_wait_recv(conn);
@@ -1373,16 +1637,16 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                 } else if (res == 0 || res == -ECONNRESET) {
                     recycle_slice(conn);
                     conn->state = ConnState::Closing;
-                    if (!conn->pending_tx || conn->pending_tx->empty()) close_conn(conn);
-                    else conn_want_write(conn);
+                    if (can_close_now(conn)) close_conn(conn);
+                    else if (!conn->uring_send_pending) conn_want_write(conn);
                 } else {
                     recycle_slice(conn);
                     if (res == -EAGAIN && conn->state != ConnState::Closing) {
                         enqueue_wait_recv(conn);
                     } else {
                         conn->state = ConnState::Closing;
-                        if (!conn->pending_tx || conn->pending_tx->empty()) close_conn(conn);
-                        else conn_want_write(conn);
+                        if (can_close_now(conn)) close_conn(conn);
+                        else if (!conn->uring_send_pending) conn_want_write(conn);
                     }
                 }
             }
