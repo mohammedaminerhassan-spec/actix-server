@@ -272,7 +272,7 @@ void HttpServer::arm_idle_timer(Worker* w, Connection* conn) noexcept {
     }
 }
 
-Connection* HttpServer::setup_accepted(Worker* w, TcpSocket client, bool& pool_exhausted) noexcept {
+HttpServer::Connection* HttpServer::setup_accepted(Worker* w, TcpSocket client, bool& pool_exhausted) noexcept {
     pool_exhausted = false;
     Connection* conn = w->conn_pool.acquire();
     if (CHTTP_UNLIKELY(!conn)) {
@@ -1041,7 +1041,7 @@ bool HttpServer::init_uring(Worker* w) noexcept {
         ::io_uring_queue_exit(&u->ring);
         return false;
     }
-    for (int i = UringState::kSliceCount - 1; i >= 0; --i) u->free_slices[u.free_count++] = i;
+    for (int i = UringState::kSliceCount - 1; i >= 0; --i) u->free_slices[u->free_count++] = i;
     u->initialized = true;
     w->uring = std::move(u);
     w->uring_mode = true;
@@ -1150,7 +1150,7 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                     ::sched_yield();
                 }
             }
-            if (!cqe && ::io_uring_wait_cqentry(&ring, &cqe) != 0) continue;
+            if (!cqe && ::io_uring_wait_cqe_nr(&ring, &cqe, 1) != 0) continue;
         }
 
         int data_cqes = 0;
