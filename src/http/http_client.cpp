@@ -309,7 +309,10 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
             resp_keep_alive   = keep_alive && view.keep_alive;
             is_chunked        = view.chunked;
             has_cl            = (view.content_length > 0) || !view.get_header("Content-Length").empty();
-            header_end_len    = view.chunked ? consumed
+            // HEAD: parse_response(head_only) returns consumed == header block
+            // length (no body follows), so subtracting content_length would
+            // truncate the header block itself.
+            header_end_len    = (view.chunked || method == HttpMethod::HEAD) ? consumed
                               : (view.content_length > 0 ? consumed - view.content_length : consumed);
             resp.raw_headers  = c.recv_buf.substr(0, header_end_len);
             headers_done      = true;
