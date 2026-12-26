@@ -42,6 +42,10 @@ public:
     parse(std::string_view raw) noexcept {
         // Reuse internal padded buffer to avoid malloc on every request;
         // reclaim oversized buffer after rare huge payloads.
+        if (CHTTP_UNLIKELY(raw.empty())) {
+            static constexpr char kEmpty[simdjson::SIMDJSON_PADDING]{};
+            return parser_.iterate(kEmpty, 0, sizeof(kEmpty));
+        }
         if (padded_buf_.size() < raw.size()) {
             padded_buf_ = simdjson::padded_string(raw.data(), raw.size());
         } else {
@@ -222,16 +226,37 @@ private:
     CHTTP_FORCE_INLINE void put_raw(const char* s, std::size_t n) noexcept {
         if (CHTTP_UNLIKELY(pos_ + n > cap_)) { overflow_ = true; return; }
         char* dst = dst_ + pos_;
-        // Inline word stores for the short keys/values that dominate JSON
-        // serialization; a libc memcpy call would cost more than the copy.
-        if (CHTTP_LIKELY(n <= 64)) {
-            std::size_t i = 0;
-            for (; i + 8 <= n; i += 8) {
-                std::uint64_t v = 0;
-                std::memcpy(&v, s + i, 8);
-                std::memcpy(dst + i, &v, 8);
+        // Overlapping-word inline copy for short keys/values (zero byte loop for >=4 B).
+        if (CHTTP_LIKELY(n <= 32)) {
+            if (n <= 8) {
+                if (n >= 4) {
+                    std::uint32_t a = 0, b = 0;
+                    std::memcpy(&a, s, 4);
+                    std::memcpy(&b, s + n - 4, 4);
+                    std::memcpy(dst, &a, 4);
+                    std::memcpy(dst + n - 4, &b, 4);
+                } else if (n > 0) {
+                    dst[0] = s[0];
+                    if (n >= 2) dst[1] = s[1];
+                    if (n == 3) dst[2] = s[2];
+                }
+            } else if (n <= 16) {
+                std::uint64_t a = 0, b = 0;
+                std::memcpy(&a, s, 8);
+                std::memcpy(&b, s + n - 8, 8);
+                std::memcpy(dst, &a, 8);
+                std::memcpy(dst + n - 8, &b, 8);
+            } else {
+                std::uint64_t a = 0, b = 0, c = 0, d = 0;
+                std::memcpy(&a, s, 8);
+                std::memcpy(&b, s + 8, 8);
+                std::memcpy(&c, s + n - 16, 8);
+                std::memcpy(&d, s + n - 8, 8);
+                std::memcpy(dst, &a, 8);
+                std::memcpy(dst + 8, &b, 8);
+                std::memcpy(dst + n - 16, &c, 8);
+                std::memcpy(dst + n - 8, &d, 8);
             }
-            for (; i < n; ++i) dst[i] = s[i];
         } else {
             std::memcpy(dst, s, n);
         }

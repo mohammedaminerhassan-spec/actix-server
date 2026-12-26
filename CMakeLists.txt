@@ -46,7 +46,7 @@ target_include_directories(chttp_simdjson PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson"
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(chttp_simdjson PRIVATE -O3)
+    target_compile_options(chttp_simdjson PRIVATE -O3 $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
 endif()
 
 # ============================================================================
@@ -59,7 +59,7 @@ target_include_directories(chttp_yyjson PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/yyjson"
 )
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(chttp_yyjson PRIVATE -O3 ${CHTTP_ARCH_FLAGS})
+    target_compile_options(chttp_yyjson PRIVATE -O3 ${CHTTP_ARCH_FLAGS} $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
 endif()
 
 # ============================================================================

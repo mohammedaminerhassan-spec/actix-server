@@ -254,7 +254,7 @@ private:
             HttpMethod         method = HttpMethod::UNKNOWN;
             bool               valid  = false;
         };
-        RouteSlot route_cache[4];
+        RouteSlot route_cache[8];
 
         // Cached 200-response header template (prefix up to Content-Length
         // digits + suffix after them), synced strictly to DateCache::current_sec().

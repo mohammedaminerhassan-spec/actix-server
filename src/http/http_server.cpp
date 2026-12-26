@@ -883,7 +883,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 std::memcpy(&hi, req.path.data() + 8, 8);
                 if (plen < 16) hi &= ((1ULL << ((plen - 8) * 8)) - 1ULL);
             }
-            auto& slot = w->route_cache[(lo ^ (lo >> 32) ^ plen) & 3];
+            auto& slot = w->route_cache[(lo ^ (lo >> 32) ^ plen) & 7];
             if (CHTTP_LIKELY(slot.valid && slot.method == req.method && slot.len == plen &&
                              slot.lo == lo && slot.hi == hi)) {
                 entry = slot.entry;

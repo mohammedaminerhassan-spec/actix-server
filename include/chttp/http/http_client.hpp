@@ -83,8 +83,12 @@ public:
     void disconnect() noexcept;
 
     [[nodiscard]] std::size_t pooled_connections() const noexcept {
-        std::lock_guard<std::mutex> lk(mutex_);
-        return idle_.size();
+        std::size_t total = 0;
+        for (const auto& sh : shards_) {
+            std::lock_guard<std::mutex> lk(sh.mu);
+            total += sh.idle.size();
+        }
+        return total;
     }
 
 private:
@@ -103,6 +107,11 @@ private:
         bool           got_any_bytes = false; // any response bytes arrived
     };
 
+    struct alignas(kCacheLineSize) PoolShard {
+        mutable std::mutex                 mu;
+        std::vector<std::unique_ptr<Conn>> idle;
+    };
+
     bool open_conn(Conn& c, std::string_view host, std::uint16_t port, bool use_tls) noexcept;
     void close_conn(Conn& c) noexcept;
     bool flush_tls_out(Conn& c) noexcept;
@@ -115,14 +124,18 @@ private:
                                        bool& was_pooled) noexcept;
     void release_conn(std::unique_ptr<Conn> c) noexcept;
 
-    static constexpr std::size_t kMaxIdleConns = 32;
+    static constexpr std::size_t kPoolShards      = 16;
+    static constexpr std::size_t kMaxIdlePerShard = 8;
 
-    std::uint32_t                 timeout_ms_;
-    bool                          verify_tls_;
-    std::atomic<bool>             follow_redirects_;
-    TlsContext                    tls_ctx_;
-    mutable std::mutex            mutex_;
-    std::vector<std::unique_ptr<Conn>> idle_;
+    static std::size_t thread_shard_index() noexcept;
+
+    std::uint32_t     timeout_ms_;
+    bool              verify_tls_;
+    std::atomic<bool> follow_redirects_;
+    std::atomic<bool> tls_ready_{false};
+    std::mutex        tls_mutex_;
+    TlsContext        tls_ctx_;
+    PoolShard         shards_[kPoolShards];
 };
 
 } // namespace chttp

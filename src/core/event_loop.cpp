@@ -143,25 +143,23 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
     if (n == 0) n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, timeout_ms);
     had_events_ = n > 0;
     if (n > 0) {
-        struct Dispatch { chttp_socket_t fd; std::uint32_t rev; EventCallback cb; void* ud; };
-        Dispatch stack_disp[kMaxEvents];
-        std::size_t dcount = 0;
+        // Single-pass dispatch directly from kernel `evs[]` (no 6 KB stack copy pass!).
+        // Re-reading `fd_to_idx_[fd]` before each callback also guards against an earlier
+        // callback in the same batch closing another ready fd.
         for (int i = 0; i < n; ++i) {
             const auto fd = static_cast<chttp_socket_t>(evs[i].data.u64);
             const auto fdi = static_cast<std::size_t>(fd);
             if (fd < 0 || fdi >= fd_to_idx_.size()) continue;
             const int idx = fd_to_idx_[fdi];
             if (idx < 0 || static_cast<std::size_t>(idx) >= entries_.size()) continue;
-            const auto& e = entries_[static_cast<std::size_t>(idx)];
+            const auto e = entries_[static_cast<std::size_t>(idx)];
+            if (e.fd != fd || !e.cb) continue;
             std::uint32_t flags = kEvNone;
             if (evs[i].events & EPOLLIN)  flags |= kEvRead;
             if (evs[i].events & EPOLLOUT) flags |= kEvWrite;
             if (evs[i].events & EPOLLERR) flags |= kEvError;
             if (evs[i].events & EPOLLHUP) flags |= kEvHup;
-            stack_disp[dcount++] = {fd, flags, e.cb, e.user_data};
-        }
-        for (std::size_t i = 0; i < dcount; ++i) {
-            if (stack_disp[i].cb) stack_disp[i].cb(stack_disp[i].fd, stack_disp[i].rev, stack_disp[i].ud);
+            e.cb(fd, flags, e.user_data);
         }
     }
     timers_.tick(now_ms_hint ? now_ms_hint : steady_now_ms());

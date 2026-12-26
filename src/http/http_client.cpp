@@ -38,15 +38,24 @@ ParsedUrl HttpClient::parse_url(std::string_view url) noexcept {
     return out;
 }
 
+std::size_t HttpClient::thread_shard_index() noexcept {
+    static std::atomic<std::size_t> next_idx{0};
+    thread_local const std::size_t idx =
+        next_idx.fetch_add(1, std::memory_order_relaxed) & (kPoolShards - 1);
+    return idx;
+}
+
 void HttpClient::disconnect() noexcept {
-    std::vector<std::unique_ptr<Conn>> idle;
-    {
-        std::lock_guard<std::mutex> lk(mutex_);
-        idle = std::move(idle_);
-        idle_.clear();
-    }
-    for (auto& c : idle) {
-        if (c) close_conn(*c);
+    for (auto& sh : shards_) {
+        std::vector<std::unique_ptr<Conn>> idle;
+        {
+            std::lock_guard<std::mutex> lk(sh.mu);
+            idle = std::move(sh.idle);
+            sh.idle.clear();
+        }
+        for (auto& c : idle) {
+            if (c) close_conn(*c);
+        }
     }
 }
 
@@ -68,11 +77,14 @@ bool HttpClient::flush_tls_out(Conn& c) noexcept {
 
 bool HttpClient::open_conn(Conn& c, std::string_view host, std::uint16_t port, bool use_tls) noexcept {
     net_init();
-    if (use_tls) {
+    if (use_tls && !tls_ready_.load(std::memory_order_acquire)) {
         // One shared SSL_CTX for all pooled TLS sessions; guard its lazy
-        // init (SSL_CTX creation) against concurrent first use.
-        std::lock_guard<std::mutex> lk(mutex_);
-        if (!tls_ctx_.valid() && !tls_ctx_.init_client(verify_tls_, false)) return false;
+        // init against concurrent first use without touching the pool locks.
+        std::lock_guard<std::mutex> lk(tls_mutex_);
+        if (!tls_ready_.load(std::memory_order_relaxed)) {
+            if (!tls_ctx_.valid() && !tls_ctx_.init_client(verify_tls_, false)) return false;
+            tls_ready_.store(true, std::memory_order_release);
+        }
     }
     c.sock = TcpSocket::connect_tcp(host, port, timeout_ms_, false);
     if (!c.sock.valid()) return false;
@@ -184,19 +196,30 @@ IoResult HttpClient::recv_bytes(Conn& c, std::uint8_t* dst, std::size_t cap, std
 std::unique_ptr<HttpClient::Conn> HttpClient::acquire_conn(std::string_view host, std::uint16_t port,
                                                            bool use_tls, bool& was_pooled) noexcept {
     was_pooled = false;
-    {
-        std::lock_guard<std::mutex> lk(mutex_);
-        for (std::size_t i = idle_.size(); i-- > 0;) {
-            Conn& c = *idle_[i];
+    auto take_from = [&](PoolShard& sh, bool blocking) -> std::unique_ptr<Conn> {
+        std::unique_lock<std::mutex> lk(sh.mu, std::defer_lock);
+        if (blocking) lk.lock();
+        else if (!lk.try_lock()) return nullptr;
+        for (std::size_t i = sh.idle.size(); i-- > 0;) {
+            Conn& c = *sh.idle[i];
             if (c.use_tls == use_tls && c.port == port && c.host == host && c.sock.valid()) {
-                std::unique_ptr<Conn> out = std::move(idle_[i]);
-                idle_[i] = std::move(idle_.back());
-                idle_.pop_back();
+                std::unique_ptr<Conn> out = std::move(sh.idle[i]);
+                sh.idle[i] = std::move(sh.idle.back());
+                sh.idle.pop_back();
                 was_pooled = true;
                 return out;
             }
         }
+        return nullptr;
+    };
+
+    const std::size_t home = thread_shard_index();
+    if (auto c = take_from(shards_[home], true)) return c;
+    // Non-blocking steal from peer shards so shared pools remain effective on 64 cores.
+    for (std::size_t step = 1; step < kPoolShards; ++step) {
+        if (auto c = take_from(shards_[(home + step) & (kPoolShards - 1)], false)) return c;
     }
+
     auto c = std::make_unique<Conn>();
     if (!open_conn(*c, host, port, use_tls)) return nullptr;
     return c;
@@ -207,11 +230,12 @@ void HttpClient::release_conn(std::unique_ptr<Conn> c) noexcept {
     // Drop previous response bytes immediately; cap idle buffer capacity.
     c->recv_buf.clear();
     if (c->recv_buf.capacity() > 65536) c->recv_buf.shrink_to_fit();
+    const std::size_t home = thread_shard_index();
     bool pooled = false;
     {
-        std::lock_guard<std::mutex> lk(mutex_);
-        if (idle_.size() < kMaxIdleConns) {
-            idle_.push_back(std::move(c));
+        std::lock_guard<std::mutex> lk(shards_[home].mu);
+        if (shards_[home].idle.size() < kMaxIdlePerShard) {
+            shards_[home].idle.push_back(std::move(c));
             pooled = true;
         }
     }
