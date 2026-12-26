@@ -145,12 +145,17 @@ bool HttpServer::run() noexcept {
 #endif
             w->loop.add(lfd, kEvRead, &HttpServer::on_accept_ev, w);
             while (running_.load(std::memory_order_acquire)) {
-                w->now_ms = steady_now_ms();
-                if (CHTTP_UNLIKELY(w->now_ms - w->last_date_ms >= 1000)) {
-                    w->last_date_ms = w->now_ms;
-                    DateCache::refresh();
+                // Refresh the cached clock only on timeout or every 64th busy
+                // poll: timers/date have >=50 ms / 1 s granularity, and this
+                // removes a vDSO clock read from almost every hot batch.
+                const int nev = w->loop.poll_once(50, w->now_ms);
+                if (nev <= 0 || (++w->poll_tick & 63u) == 0) {
+                    w->now_ms = steady_now_ms();
+                    if (CHTTP_UNLIKELY(w->now_ms - w->last_date_ms >= 1000)) {
+                        w->last_date_ms = w->now_ms;
+                        DateCache::refresh();
+                    }
                 }
-                w->loop.poll_once(50, w->now_ms);
             }
             w->loop.remove(lfd);
             w->listen_sock.close();
@@ -162,12 +167,14 @@ bool HttpServer::run() noexcept {
     if (cfg_.pin_threads) pin_current_thread_to_core(main_w->id);
     main_w->loop.add(listen_sock_.native_handle(), kEvRead, &HttpServer::on_accept_ev, main_w);
     while (running_.load(std::memory_order_acquire)) {
-        main_w->now_ms = steady_now_ms();
-        if (CHTTP_UNLIKELY(main_w->now_ms - main_w->last_date_ms >= 1000)) {
-            main_w->last_date_ms = main_w->now_ms;
-            DateCache::refresh();
+        const int nev = main_w->loop.poll_once(50, main_w->now_ms);
+        if (nev <= 0 || (++main_w->poll_tick & 63u) == 0) {
+            main_w->now_ms = steady_now_ms();
+            if (CHTTP_UNLIKELY(main_w->now_ms - main_w->last_date_ms >= 1000)) {
+                main_w->last_date_ms = main_w->now_ms;
+                DateCache::refresh();
+            }
         }
-        main_w->loop.poll_once(50, main_w->now_ms);
     }
     main_w->loop.remove(listen_sock_.native_handle());
 
@@ -195,12 +202,17 @@ bool HttpServer::start_async() noexcept {
 #endif
             w->loop.add(lfd, kEvRead, &HttpServer::on_accept_ev, w);
             while (running_.load(std::memory_order_acquire)) {
-                w->now_ms = steady_now_ms();
-                if (CHTTP_UNLIKELY(w->now_ms - w->last_date_ms >= 1000)) {
-                    w->last_date_ms = w->now_ms;
-                    DateCache::refresh();
+                // Refresh the cached clock only on timeout or every 64th busy
+                // poll: timers/date have >=50 ms / 1 s granularity, and this
+                // removes a vDSO clock read from almost every hot batch.
+                const int nev = w->loop.poll_once(50, w->now_ms);
+                if (nev <= 0 || (++w->poll_tick & 63u) == 0) {
+                    w->now_ms = steady_now_ms();
+                    if (CHTTP_UNLIKELY(w->now_ms - w->last_date_ms >= 1000)) {
+                        w->last_date_ms = w->now_ms;
+                        DateCache::refresh();
+                    }
                 }
-                w->loop.poll_once(50, w->now_ms);
             }
             w->loop.remove(lfd);
             w->listen_sock.close();

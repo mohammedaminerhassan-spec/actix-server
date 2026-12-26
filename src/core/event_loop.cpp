@@ -8,6 +8,7 @@
   #endif
   #include <winsock2.h>
 #elif defined(CHTTP_PLATFORM_LINUX)
+  #include <sched.h>
   #include <sys/epoll.h>
   #include <unistd.h>
 #endif
@@ -121,14 +122,17 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
     epoll_event evs[kMaxEvents];
     int n = 0;
     // Spin-before-block: after a busy poll, briefly re-check with timeout 0
-    // (a handful of syscalls, ~5 us worst case) before sleeping in epoll_wait.
-    // Closed-loop clients typically send the next request within microseconds
-    // of our reply; catching it here skips the sleep/wakeup latency entirely.
+    // before sleeping in epoll_wait. Closed-loop clients typically send the
+    // next request within a few microseconds of our reply; catching it here
+    // skips the sleep/wakeup latency entirely. sched_yield() between empty
+    // checks lets a co-resident client thread (wrk on shared cores) run and
+    // produce the next request instead of being starved by the spinner.
     // Under load the first non-blocking check succeeds, so it costs nothing.
     if (timeout_ms > 0 && had_events_) {
-        for (int s = 0; s < 8; ++s) {
+        for (int s = 0; s < 32; ++s) {
             n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, 0);
             if (n != 0) break;
+            ::sched_yield();
         }
     }
     if (n == 0) n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, timeout_ms);
