@@ -24,6 +24,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+  #include <liburing.h>
+#endif
+
 namespace chttp {
 
 struct ServerConfig {
@@ -43,6 +47,7 @@ struct ServerConfig {
     std::uint64_t ws_ping_interval_ms = 20000;       // Server WS ping keepalive (0 = off); no pong by next ping -> close
     bool          pin_threads      = false;          // Opt-in CPU pinning (best on isolated/dedicated hosts)
     bool          send_date_header = true;           // RFC 9110 Date header; disable for minimal wire (37 B/resp)
+    bool          use_io_uring     = true;           // Linux/liburing: batched-recv io_uring backend (auto-fallback epoll)
 };
 
 struct ServerStats {
@@ -117,6 +122,12 @@ private:
         TlsSession*            tls            = nullptr; // Allocated ONLY when TLS is enabled!
         h2::Session*           h2             = nullptr; // Allocated ONLY when ALPN == "h2"!
         ws::Opcode             ws_frag_opcode = ws::Opcode::Text;
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+        std::int32_t           uring_slice = -1; // slice index into the worker slab while a recv SQE is in flight
+        std::uint32_t          uring_ops   = 0;  // outstanding SQEs (recv + poll) referencing this conn
+        bool                   uring_poll_pending = false;
+        bool                   uring_deferred     = false; // closed, slot released when uring_ops hits 0
+#endif
         std::uint64_t          last_active_ms = 0;
         std::uint32_t          tx_offset      = 0;
         ConnState              state          = ConnState::Http;
@@ -154,6 +165,25 @@ private:
         [[nodiscard]] std::size_t size() const noexcept { return size_; }
     };
 
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+    // Per-worker io_uring state (Linux only). Recv buffers are slices of one
+    // lazily-touched slab: untouched slices cost 0 RSS, so peak memory grows
+    // only with actually-outstanding receives (max 256 x 4 KB per worker).
+    struct UringState {
+        io_uring              ring{};
+        bool                  initialized     = false;
+        bool                  accept_pending  = false;
+        bool                  timeout_pending = false;
+        static constexpr int  kSliceSize      = 4096;
+        static constexpr int  kSliceCount     = 256;
+        std::uint8_t*         slices          = nullptr; // kSliceCount * kSliceSize slab
+        int                   free_slices[kSliceCount]{};
+        int                   free_count      = 0;
+        struct __kernel_timespec timeout_ts{0, 50 * 1000 * 1000}; // 50 ms tick wakeup
+        std::vector<Connection*> wait_recv; // conns waiting for a free slice
+    };
+#endif
+
     struct alignas(kCacheLineSize) Worker {
         HttpServer*            server = nullptr;
         std::size_t            id     = 0;
@@ -168,6 +198,11 @@ private:
         std::uint64_t          now_ms       = 0; // Cached clock, refreshed every 64 polls / on timeout
         std::uint32_t          poll_tick    = 0;
         std::uint64_t          last_date_ms = 0;
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+        std::unique_ptr<UringState> uring;
+        bool                   uring_mode = false;
+        std::vector<Connection*> deferred; // closed conns with SQEs in flight (slot freed at last CQE)
+#endif
 
         // Plain non-atomic hot-path counters (zero cache-line bouncing!)
         std::uint64_t total_requests  = 0;
@@ -216,6 +251,19 @@ private:
     static void on_idle_timeout(void* ud) noexcept;
     static void on_ws_ping_timeout(void* ud) noexcept;
 
+    void serve_worker(Worker* w) noexcept;
+    void arm_idle_timer(Worker* w, Connection* conn) noexcept;
+    Connection* setup_accepted(Worker* w, TcpSocket client, bool& pool_exhausted) noexcept;
+    void process_read_data(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;
+    bool feed_tls(Connection* conn, const std::uint8_t* data, std::size_t len) noexcept;
+    void conn_want_write(Connection* conn) noexcept;
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+    bool init_uring(Worker* w) noexcept;
+    void uring_loop(Worker* w) noexcept;
+    void uring_submit_recv(Worker* w, Connection* conn) noexcept;
+    void uring_submit_poll(Worker* w, Connection* conn) noexcept;
+    void maybe_release_deferred(Worker* w, Connection* conn) noexcept;
+#endif
     void handle_accept(Worker* w) noexcept;
     void handle_client_io(Connection* conn, std::uint32_t events) noexcept;
     void process_http(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;

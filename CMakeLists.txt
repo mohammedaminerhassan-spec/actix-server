@@ -120,6 +120,16 @@ if(WIN32)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(chttp PUBLIC Threads::Threads)
+    # Optional io_uring backend (Linux): batched recv across connections.
+    # Missing liburing (or kernel without io_uring) falls back to epoll.
+    find_library(CHTTP_URING_LIBRARY NAMES uring)
+    if(CHTTP_URING_LIBRARY)
+        message(STATUS "Chttp: liburing found (${CHTTP_URING_LIBRARY}) — io_uring backend enabled")
+        target_link_libraries(chttp PUBLIC ${CHTTP_URING_LIBRARY})
+        target_compile_definitions(chttp PUBLIC CHTTP_HAS_LIBURING=1)
+    else()
+        message(STATUS "Chttp: liburing not found — epoll backend only")
+    endif()
 endif()
 
 if(CHTTP_ENABLE_TLS)
