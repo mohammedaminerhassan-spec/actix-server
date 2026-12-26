@@ -32,6 +32,13 @@ int main() {
         int tv = std::atoi(t);
         if (tv > 0) cfg.threads = static_cast<std::size_t>(tv);
     }
+    if (const char* u = std::getenv("USE_IO_URING")) {
+        cfg.use_io_uring = (std::atoi(u) != 0);
+    }
+    if (const char* sp = std::getenv("SPIN_ITERS")) {
+        int sv = std::atoi(sp);
+        if (sv >= 0) cfg.epoll_spin_iters = sv;
+    }
 
     HttpServer server(cfg);
 
@@ -40,12 +47,14 @@ int main() {
     });
 
     server.router().get("/json", [](const HttpRequest&, Response& res) {
-        thread_local char buf[128];
-        json::JsonWriter w(buf, sizeof(buf));
-        w.begin_object();
-        w.kv("message", "Hello, World!");
-        w.end_object();
-        res.json(w.view());
+        res.json_write([](void*, char* dst, std::size_t cap, std::size_t& out_len) noexcept {
+            json::JsonWriter w(dst, cap);
+            w.begin_object();
+            w.key_raw("message");
+            w.val_string_raw("Hello, World!");
+            w.end_object();
+            out_len = w.overflow() ? cap + 1 : w.size();
+        });
     });
 
     // Graceful signal shutdown (start_async + stop) instead of run(): a

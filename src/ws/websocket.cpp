@@ -1,13 +1,59 @@
 #include "chttp/ws/websocket.hpp"
-#include "simdjson.h"
 
 #include <cstring>
 
 namespace chttp::ws {
 
+// Zero-dependency RFC 3629 UTF-8 validator with AVX2/SWAR ASCII fast path.
+// Keeps `simdjson` out of static HTTP/WS binaries that do not use json::Parser.
 bool validate_utf8(std::string_view text) noexcept {
-    if (text.empty()) return true;
-    return simdjson::validate_utf8(text.data(), text.size());
+    const auto* p = reinterpret_cast<const std::uint8_t*>(text.data());
+    const std::size_t n = text.size();
+    std::size_t i = 0;
+
+    while (i < n) {
+#if defined(__AVX2__)
+        while (i + 32 <= n) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+            if (_mm256_movemask_epi8(v) != 0) break;
+            i += 32;
+        }
+#endif
+        while (i + 8 <= n) {
+            std::uint64_t w = 0;
+            std::memcpy(&w, p + i, 8);
+            if ((w & 0x8080808080808080ULL) != 0) break;
+            i += 8;
+        }
+        while (i < n && p[i] < 0x80) ++i;
+        if (i >= n) return true;
+
+        const std::uint8_t b0 = p[i];
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= n || (p[i + 1] & 0xC0) != 0x80) return false;
+            i += 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= n) return false;
+            const std::uint8_t b1 = p[i + 1];
+            const std::uint8_t b2 = p[i + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 && b1 < 0xA0) return false; // overlong
+            if (b0 == 0xED && b1 > 0x9F) return false; // UTF-16 surrogate
+            i += 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= n) return false;
+            const std::uint8_t b1 = p[i + 1];
+            const std::uint8_t b2 = p[i + 2];
+            const std::uint8_t b3 = p[i + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 && b1 < 0x90) return false; // overlong
+            if (b0 == 0xF4 && b1 > 0x8F) return false; // > U+10FFFF
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 
 namespace {

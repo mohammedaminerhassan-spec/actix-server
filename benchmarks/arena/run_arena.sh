@@ -11,14 +11,15 @@ SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/tmp/arena_summary.md}"
 
 mkdir -p "${SCRIPT_DIR}/results"
 
-# List of frameworks: "Display Name|binary_path"
+# List of frameworks: "Display Name|binary_path|extra_env"
 FRAMEWORKS=(
-  "Chttp-web (C++20)|${SCRIPT_DIR}/chttp/build/bench_chttp"
-  "Actix-web (Rust)|${SCRIPT_DIR}/actix/target/release/bench_actix"
-  "ntex (Rust)|${SCRIPT_DIR}/ntex/target/release/bench_ntex"
-  "Proa/Axum (Rust)|${SCRIPT_DIR}/proa/target/release/bench_proa"
-  "Drogon+Trantor (C++)|${SCRIPT_DIR}/drogon/build/bench_drogon"
-  "Cinatra (C++20)|${SCRIPT_DIR}/cinatra/build/bench_cinatra"
+  "Chttp-web (C++20, epoll)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
+  "Chttp-web (C++20, io_uring)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=1"
+  "Actix-web (Rust)|${SCRIPT_DIR}/actix/target/release/bench_actix|"
+  "ntex (Rust)|${SCRIPT_DIR}/ntex/target/release/bench_ntex|"
+  "Proa/Axum (Rust)|${SCRIPT_DIR}/proa/target/release/bench_proa|"
+  "Drogon+Trantor (C++)|${SCRIPT_DIR}/drogon/build/bench_drogon|"
+  "Cinatra (C++20)|${SCRIPT_DIR}/cinatra/build/bench_cinatra|"
 )
 
 get_rss_kb() {
@@ -42,14 +43,19 @@ run_one() {
   local name="$1"
   local bin="$2"
   local port="$3"
+  local extra_env="${4:-}"
 
   if [[ ! -x "${bin}" ]]; then
     echo "| ${name} | _skipped (missing bin)_ | - | - | - | - | - |" >> "${SUMMARY_FILE}"
     return
   fi
 
-  echo "==> Benchmarking ${name} on 127.0.0.1:${port} (THREADS=${THREADS})"
-  PORT="${port}" THREADS="${THREADS}" "${bin}" >/dev/null 2>&1 &
+  echo "==> Benchmarking ${name} on 127.0.0.1:${port} (THREADS=${THREADS} ${extra_env})"
+  if [[ -n "${extra_env}" ]]; then
+    env PORT="${port}" THREADS="${THREADS}" ${extra_env} "${bin}" >/dev/null 2>&1 &
+  else
+    PORT="${port}" THREADS="${THREADS}" "${bin}" >/dev/null 2>&1 &
+  fi
   local pid=$!
 
   # Wait until ready
@@ -108,10 +114,12 @@ run_one() {
   echo "| **${name}** | ${pt_rps} | ${pt_lat} | ${pp_rps} | ${js_rps} | ${idle_mb} MB | ${peak_mb} MB |" >> "${SUMMARY_FILE}"
 }
 
+CPU_MODEL="$(lscpu 2>/dev/null | awk -F: '/Model name/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' || echo "unknown")"
+
 {
   echo "# HTTP Framework Benchmark Arena (Linux)"
   echo ""
-  echo "- **Host CPUs**: \`$(nproc)\` cores"
+  echo "- **Host CPUs**: \`$(nproc)\` cores (\`${CPU_MODEL}\`)"
   echo "- **Config**: \`THREADS=${THREADS}\`, \`CONNS=${CONNS}\`, \`DURATION=${DURATION}\`, \`WRK_THREADS=${WRK_THREADS}\`"
   echo "- **Pipelining**: 16 requests/batch via \`wrk\` Lua script"
   echo ""
@@ -121,9 +129,8 @@ run_one() {
 
 idx=0
 for entry in "${FRAMEWORKS[@]}"; do
-  name="${entry%%|*}"
-  bin="${entry##*|}"
-  run_one "${name}" "${bin}" "$((PORT_BASE + idx))"
+  IFS='|' read -r name bin extra_env <<< "${entry}"
+  run_one "${name}" "${bin}" "$((PORT_BASE + idx))" "${extra_env}"
   idx=$((idx + 1))
 done
 

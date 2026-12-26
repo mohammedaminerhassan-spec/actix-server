@@ -52,7 +52,7 @@ struct Frame {
 // Build HTTP 101 Switching Protocols response for server upgrade
 std::size_t build_handshake_response(std::string_view sec_websocket_key, char* dst, std::size_t cap) noexcept;
 
-// SIMD UTF-8 validation (uses simdjson::validate_utf8 at 10+ GB/s!)
+// Zero-dependency RFC 3629 UTF-8 validation (AVX2/SWAR ASCII fast path)
 [[nodiscard]] bool validate_utf8(std::string_view text) noexcept;
 
 // ============================================================================
