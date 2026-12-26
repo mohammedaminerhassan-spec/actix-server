@@ -18,3 +18,25 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-O3 -flto>)
     target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-flto>)
 endif()
+
+# Fully static binary on Linux: no ld.so/libstdc++.so faulted pages at idle
+# (lower Idle RSS), same hot code. Arena-only (library users stay dynamic).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static>)
+endif()
+
+# Profile-guided optimization (GCC only): build with -DCHTTP_PGO=generate, run
+# a short wrk training load (graceful exit flushes .gcda), then rebuild the
+# SAME build dir with -DCHTTP_PGO=use so hot paths get profile-based layout.
+set(CHTTP_PGO "" CACHE STRING "PGO stage: generate, use, or empty")
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+    if(CHTTP_PGO STREQUAL "generate")
+        target_compile_options(chttp PRIVATE -fprofile-generate)
+        target_compile_options(bench_chttp PRIVATE -fprofile-generate)
+        target_link_options(bench_chttp PRIVATE -fprofile-generate)
+    elseif(CHTTP_PGO STREQUAL "use")
+        target_compile_options(chttp PRIVATE -fprofile-use -fprofile-correction)
+        target_compile_options(bench_chttp PRIVATE -fprofile-use -fprofile-correction)
+        target_link_options(bench_chttp PRIVATE -fprofile-use -fprofile-correction)
+    endif()
+endif()

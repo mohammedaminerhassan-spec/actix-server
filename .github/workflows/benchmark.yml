@@ -34,10 +34,33 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Chttp-web
+      - name: Build Chttp-web (PGO train + static)
         run: |
+          set -e
           cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release
+            -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=generate
+          cmake --build benchmarks/arena/chttp/build --parallel
+          # Train on representative load; bench_chttp exits gracefully on
+          # SIGTERM (start_async + stop) so .gcda profile data is flushed.
+          PORT=18123 THREADS=4 ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
+          pid=$!
+          for _ in $(seq 1 50); do
+            if curl -sf "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          wrk -t2 -c256 -d3s "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1 || true
+          wrk -t2 -c256 -d3s -s benchmarks/arena/pipeline.lua "http://127.0.0.1:18123/plaintext" -- /plaintext >/dev/null 2>&1 || true
+          wrk -t2 -c256 -d3s "http://127.0.0.1:18123/json" >/dev/null 2>&1 || true
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          # Fall back to a plain optimized build if no profile was produced.
+          PGO=use
+          if ! find benchmarks/arena/chttp/build -name '*.gcda' -print -quit | grep -q .; then
+            echo "No .gcda profile found — building without PGO"
+            PGO=
+          fi
+          cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=$PGO
           cmake --build benchmarks/arena/chttp/build --parallel
 
       - name: Build Chttp-web tests & verify

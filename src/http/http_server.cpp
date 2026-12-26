@@ -45,6 +45,24 @@ CHTTP_FORCE_INLINE void copy_bytes(char* dst, const char* src, std::size_t n) no
     for (; i < n; ++i) dst[i] = src[i];
 }
 
+// Word-at-a-time copy for the ~100 B template prefix: straight-line 8-byte
+// loads/stores plus one overlapping tail word beat a libc memcpy PLT call.
+// Buffers are always distinct (template -> cork), so overlap is safe.
+CHTTP_FORCE_INLINE void copy_words(char* dst, const char* src, std::size_t n) noexcept {
+    if (CHTTP_UNLIKELY(n < 16)) { copy_bytes(dst, src, n); return; }
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, src + i, 8);
+        std::memcpy(dst + i, &v, 8);
+    }
+    if (i < n) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, src + n - 8, 8);
+        std::memcpy(dst + n - 8, &v, 8);
+    }
+}
+
 // Word-at-a-time equality of a string_view against a string literal.
 template <std::size_t N>
 CHTTP_FORCE_INLINE bool ct_eq(std::string_view sv, const char (&lit)[N]) noexcept {
@@ -685,7 +703,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 const std::size_t est = w->tmpl_prefix_len + numlen + w->tmpl_suffix_len + body.size();
                 if (cork_pos + est <= cork_cap) {
                     char* dst = w->send_buf.data() + cork_pos;
-                    std::memcpy(dst, w->tmpl_prefix, w->tmpl_prefix_len);
+                    copy_words(dst, w->tmpl_prefix, w->tmpl_prefix_len);
                     dst += w->tmpl_prefix_len;
                     copy_bytes(dst, numbuf, numlen);
                     dst += numlen;

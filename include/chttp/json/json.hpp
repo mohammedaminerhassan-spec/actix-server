@@ -148,7 +148,20 @@ private:
 
     CHTTP_FORCE_INLINE void put_raw(const char* s, std::size_t n) noexcept {
         if (CHTTP_UNLIKELY(pos_ + n > cap_)) { overflow_ = true; return; }
-        std::memcpy(dst_ + pos_, s, n);
+        char* dst = dst_ + pos_;
+        // Inline word stores for the short keys/values that dominate JSON
+        // serialization; a libc memcpy call would cost more than the copy.
+        if (CHTTP_LIKELY(n <= 64)) {
+            std::size_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                std::uint64_t v = 0;
+                std::memcpy(&v, s + i, 8);
+                std::memcpy(dst + i, &v, 8);
+            }
+            for (; i < n; ++i) dst[i] = s[i];
+        } else {
+            std::memcpy(dst, s, n);
+        }
         pos_ += n;
     }
 

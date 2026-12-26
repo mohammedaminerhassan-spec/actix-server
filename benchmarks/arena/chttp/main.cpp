@@ -1,9 +1,16 @@
 #include "chttp/chttp.hpp"
 
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <thread>
 
 using namespace chttp;
+
+namespace {
+volatile std::sig_atomic_t g_stop = 0;
+void on_stop_signal(int) noexcept { g_stop = 1; }
+} // namespace
 
 int main() {
     ServerConfig cfg;
@@ -40,5 +47,15 @@ int main() {
         res.json(w.view());
     });
 
-    return server.run() ? 0 : 1;
+    // Graceful signal shutdown (start_async + stop) instead of run(): a
+    // SIGKILL/SIGTERM-default exit skips atexit handlers, which would lose
+    // -fprofile-generate (.gcda) coverage data written at normal exit.
+    std::signal(SIGINT, on_stop_signal);
+    std::signal(SIGTERM, on_stop_signal);
+    if (!server.bind() || !server.start_async()) return 1;
+    while (g_stop == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    server.stop();
+    return 0;
 }

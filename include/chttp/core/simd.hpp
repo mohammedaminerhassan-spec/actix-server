@@ -206,6 +206,31 @@ CHTTP_FORCE_INLINE void ws_xor_mask(std::uint8_t* data, std::size_t len, const s
         i += 32;
     }
 #endif
+    // SWAR tail / small-input path (JSON keys/values are usually <32 B):
+    // quote, backslash, and control bytes (<0x20) in one word probe.
+    // The candidate byte is verified, so SWAR borrow false-positives
+    // (only possible above a true match) cannot escape.
+    const std::uint64_t ones = 0x0101010101010101ULL;
+    const std::uint64_t highs = 0x8080808080808080ULL;
+    const std::uint64_t bq = ones * static_cast<std::uint64_t>(static_cast<unsigned char>('"'));
+    const std::uint64_t bs = ones * static_cast<std::uint64_t>(static_cast<unsigned char>('\\'));
+    const std::uint64_t bctrl = ones * 0x20ULL;
+    while (i + 8 <= len) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, ptr + i, 8);
+        const std::uint64_t xq = v ^ bq;
+        const std::uint64_t xs = v ^ bs;
+        const std::uint64_t hits = ((xq - ones) & ~xq & highs) |
+                                   ((xs - ones) & ~xs & highs) |
+                                   ((v - bctrl) & ~v & highs);
+        if (hits != 0) {
+            const std::size_t idx = i + (static_cast<std::size_t>(std::countr_zero(hits)) >> 3);
+            const auto c = static_cast<unsigned char>(ptr[idx]);
+            if (c == '"' || c == '\\' || c < 0x20) return idx;
+            break; // false positive: rescan this word scalar-wise below
+        }
+        i += 8;
+    }
     for (; i < len; ++i) {
         const auto c = static_cast<unsigned char>(ptr[i]);
         if (c == '"' || c == '\\' || c < 0x20) return i;
