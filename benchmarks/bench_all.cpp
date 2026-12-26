@@ -192,6 +192,81 @@ int main() {
         }
     }
 
+    // 11. Live WebSocket echo load + RSS (multi-connection)
+    {
+        auto read_rss_kb = []() -> long {
+#if defined(__linux__)
+            FILE* f = std::fopen("/proc/self/status", "r");
+            if (!f) return -1;
+            char line[256];
+            long kb = -1;
+            while (std::fgets(line, sizeof(line), f)) {
+                if (std::sscanf(line, "VmRSS: %ld", &kb) == 1) break;
+            }
+            std::fclose(f);
+            return kb;
+#else
+            return -1;
+#endif
+        };
+        ServerConfig cfg;
+        cfg.host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.threads = 2;
+        cfg.max_conns = 256;
+        HttpServer server(cfg);
+        server.on_websocket("/ws", [](ws::Opcode op, std::string_view payload, std::string& reply, ws::Opcode& reply_op) {
+            reply_op = op;
+            reply.assign(payload);
+        });
+        if (server.bind() && server.start_async()) {
+            const std::uint16_t port = server.bound_port();
+            constexpr int kConns = 32;
+            constexpr int kIters = 1500;
+            std::vector<std::unique_ptr<ws::WsClient>> clients;
+            int connected = 0;
+            for (int i = 0; i < kConns; ++i) {
+                auto c = std::make_unique<ws::WsClient>(5000);
+                if (c->connect("127.0.0.1", port, "/ws")) {
+                    ++connected;
+                    clients.push_back(std::move(c));
+                }
+            }
+            const long idle_kb = read_rss_kb();
+            std::atomic<int> errs{0};
+            std::atomic<long long> total_ns{0};
+            std::vector<std::thread> pool;
+            const auto t0 = steady_now_ns();
+            for (auto& cp : clients) {
+                ws::WsClient* c = cp.get();
+                pool.emplace_back([c, &errs, &total_ns]() {
+                    for (int i = 0; i < kIters; ++i) {
+                        const auto s0 = steady_now_ns();
+                        if (!c->send_text("hello-ws")) { ++errs; return; }
+                        ws::Opcode rop = ws::Opcode::Binary;
+                        std::string rmsg;
+                        if (!c->recv_message(rop, rmsg) || rop != ws::Opcode::Text || rmsg != "hello-ws") { ++errs; return; }
+                        total_ns += static_cast<long long>(steady_now_ns() - s0);
+                    }
+                });
+            }
+            for (auto& th : pool) th.join();
+            const double sec = static_cast<double>(steady_now_ns() - t0) / 1e9;
+            const long peak_kb = read_rss_kb();
+            const ServerStats st = server.stats();
+            const long long ops = static_cast<long long>(connected) * kIters - errs.load();
+            const double rps = sec > 0 ? static_cast<double>(ops) / sec : 0;
+            const double avg_us = ops > 0 ? (total_ns.load() / static_cast<double>(ops)) / 1000.0 : 0;
+            std::printf("\n  WS echo (%d conns)             : %8.0f msg/s  (avg %.1f us/op, errs=%d)\n",
+                        connected, rps, avg_us, errs.load());
+            std::printf("  WS RSS idle/peak (process)     : %ld KB / %ld KB (conn %zu B, active %llu, pool %zu B)\n",
+                        idle_kb, peak_kb, st.conn_struct_size,
+                        static_cast<unsigned long long>(st.active_conns), st.pool_bytes);
+            for (auto& cp : clients) cp->close();
+            server.stop();
+        }
+    }
+
     std::printf("\n(sink=%zu)\n", static_cast<std::size_t>(sink));
     return 0;
 }

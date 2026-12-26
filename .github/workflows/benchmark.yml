@@ -75,6 +75,7 @@ jobs:
           CXX=clang++ CC=clang cmake -S . -B build_ci -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build_ci --parallel
           ./build_ci/chttp_tests
+          ./build_ci/chttp_bench
 
       - name: Build Actix-web (Rust)
         run: |

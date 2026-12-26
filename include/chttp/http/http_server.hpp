@@ -40,6 +40,7 @@ struct ServerConfig {
     std::size_t   max_pending_tx  = 4 * 1024 * 1024; // 4 MB backpressure cap
     int           backlog         = 4096;
     bool          validate_ws_utf8 = true;
+    std::uint64_t ws_ping_interval_ms = 20000;       // Server WS ping keepalive (0 = off); no pong by next ping -> close
     bool          pin_threads      = false;          // Opt-in CPU pinning (best on isolated/dedicated hosts)
     bool          send_date_header = true;           // RFC 9110 Date header; disable for minimal wire (37 B/resp)
 };
@@ -111,6 +112,8 @@ private:
         std::string*           pending_tx     = nullptr; // Allocated ONLY on backpressure!
         std::string*           partial_rx     = nullptr; // Allocated ONLY on split frame/req!
         std::string*           ws_frag        = nullptr; // Allocated ONLY on fragmented WS messages!
+        TimerWheel::TimerNode* ws_ping_timer  = nullptr;
+        bool                   ws_awaiting_pong = false;
         TlsSession*            tls            = nullptr; // Allocated ONLY when TLS is enabled!
         h2::Session*           h2             = nullptr; // Allocated ONLY when ALPN == "h2"!
         ws::Opcode             ws_frag_opcode = ws::Opcode::Text;
@@ -211,6 +214,7 @@ private:
     static void on_accept_ev(chttp_socket_t fd, std::uint32_t events, void* ud) noexcept;
     static void on_client_ev(chttp_socket_t fd, std::uint32_t events, void* ud) noexcept;
     static void on_idle_timeout(void* ud) noexcept;
+    static void on_ws_ping_timeout(void* ud) noexcept;
 
     void handle_accept(Worker* w) noexcept;
     void handle_client_io(Connection* conn, std::uint32_t events) noexcept;

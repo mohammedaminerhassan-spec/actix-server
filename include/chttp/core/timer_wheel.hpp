@@ -96,7 +96,13 @@ public:
                     if (cb) cb(ud);
                     ++fired;
                 } else {
-                    // Long timer (> wheel span): re-link into same bucket for future lap
+                    // Not yet expired (visited up to one tick early, or a long
+                    // timer beyond the wheel span): re-insert by remaining
+                    // ticks instead of waiting a full lap in the same bucket.
+                    const std::uint64_t remain_ms = cur->expire_ms - now_ms;
+                    std::uint64_t rticks = (remain_ms + tick_ms_ - 1) / tick_ms_;
+                    if (rticks == 0) rticks = 1;
+                    cur->slot = (current_tick_ + rticks) & kWheelMask;
                     link(cur);
                 }
                 cur = next;

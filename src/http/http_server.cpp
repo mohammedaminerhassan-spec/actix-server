@@ -275,6 +275,24 @@ void HttpServer::on_idle_timeout(void* ud) noexcept {
     conn->worker->server->close_conn(conn);
 }
 
+void HttpServer::on_ws_ping_timeout(void* ud) noexcept {
+    auto* conn = static_cast<Connection*>(ud);
+    conn->ws_ping_timer = nullptr;
+    Worker* w = conn->worker;
+    HttpServer* srv = w->server;
+    if (srv->cfg_.ws_ping_interval_ms == 0 || conn->state != ConnState::WebSocket) return;
+    if (conn->ws_awaiting_pong) {
+        srv->close_conn(conn); // peer ignored the previous ping: dead conn
+        return;
+    }
+    std::uint8_t ping_frame[4];
+    const std::size_t n = ws::encode_frame(ping_frame, sizeof(ping_frame), ws::Opcode::Ping, nullptr, 0);
+    srv->write_or_queue(conn, ping_frame, n);
+    conn->ws_awaiting_pong = true;
+    conn->ws_ping_timer = w->loop.timers().schedule(
+        srv->cfg_.ws_ping_interval_ms, &HttpServer::on_ws_ping_timeout, conn, steady_now_ms());
+}
+
 void HttpServer::handle_accept(Worker* w) noexcept {
     TcpSocket& lsock = w->listen_sock.valid() ? w->listen_sock : listen_sock_;
     // Drain accept queue completely until WouldBlock (required for Linux EPOLLET)
@@ -627,6 +645,10 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 if (n > 0) {
                     write_or_queue(conn, hs_buf, n);
                     conn->state = ConnState::WebSocket;
+                    if (cfg_.ws_ping_interval_ms > 0) {
+                        conn->ws_ping_timer = w->loop.timers().schedule(
+                            cfg_.ws_ping_interval_ms, &HttpServer::on_ws_ping_timeout, conn, steady_now_ms());
+                    }
                     offset += consumed;
                     // Process any pipelined WS frames right away (erase HTTP prefix first so partial_rx stays aligned!)
                     if (offset < len) {
@@ -844,10 +866,22 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
                 ws_handler_(op, payload, reply, reply_op);
                 if (!reply.empty()) {
                     const std::size_t need = reply.size() + 16;
-                    std::uint8_t* dst = (need <= w->send_buf.size())
-                                            ? reinterpret_cast<std::uint8_t*>(w->send_buf.data())
-                                            : reinterpret_cast<std::uint8_t*>(w->arena.alloc_chars(need));
-                    const std::size_t cap = (need <= w->send_buf.size()) ? w->send_buf.size() : need;
+                    // Heap buffer for oversized replies: the per-worker arena
+                    // is only reset between HTTP requests, so WS connections
+                    // would leak overflow blocks if replies allocated from it.
+                    // write_or_queue copies queued bytes, so `encoded` may die
+                    // at scope exit.
+                    std::string encoded;
+                    std::uint8_t* dst = nullptr;
+                    std::size_t cap = 0;
+                    if (need <= w->send_buf.size()) {
+                        dst = reinterpret_cast<std::uint8_t*>(w->send_buf.data());
+                        cap = w->send_buf.size();
+                    } else {
+                        encoded.resize(need);
+                        dst = reinterpret_cast<std::uint8_t*>(encoded.data());
+                        cap = need;
+                    }
                     const std::size_t n = ws::encode_frame(dst, cap, reply_op, reply.data(), reply.size(), true, false);
                     if (n > 0) {
                         write_or_queue(conn, dst, n);
@@ -869,6 +903,8 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
             std::size_t n = ws::encode_frame(pong_buf, sizeof(pong_buf), ws::Opcode::Pong,
                                              frame.payload, frame.payload_len < 125 ? frame.payload_len : 125);
             write_or_queue(conn, pong_buf, n);
+        } else if (frame.opcode == ws::Opcode::Pong) {
+            conn->ws_awaiting_pong = false;
         } else if (frame.opcode == ws::Opcode::Continuation) {
             // RFC 6455 §5.4: continuation frames are only valid inside a
             // fragmented message started by a Text/Binary frame with FIN=0.
@@ -923,6 +959,11 @@ void HttpServer::close_conn(Connection* conn) noexcept {
         w->loop.timers().cancel(conn->idle_timer);
         conn->idle_timer = nullptr;
     }
+    if (conn->ws_ping_timer) {
+        w->loop.timers().cancel(conn->ws_ping_timer);
+        conn->ws_ping_timer = nullptr;
+    }
+    conn->ws_awaiting_pong = false;
     w->loop.remove(conn->sock.native_handle());
     conn->sock.close();
     w->conn_pool.release(conn);

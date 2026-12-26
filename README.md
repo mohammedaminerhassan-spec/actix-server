@@ -107,7 +107,8 @@ concurrently by worker threads afterwards.
 - **HTTP/2 & TLS**: OpenSSL TLS 1.2/1.3 Memory BIOs with ALPN (`h2`, `http/1.1`),
   RFC 9113 framing session, RFC 7541 HPACK codec with canonical Huffman decoding.
 - **WebSocket**: RFC 6455 handshake (built-in SHA-1 + Base64), fragmented-message
-  reassembly, AVX2/SSE2 payload XOR masking, `simdjson::validate_utf8`,
+  reassembly, server ping keepalive (`ws_ping_interval_ms`, closes peers that
+  never pong), AVX2/SSE2 payload XOR masking, `simdjson::validate_utf8`,
   `BroadcastHub` (encode-once fan-out), and a matching `WsClient`.
 - **HTTP Client**: keep-alive HTTP/1.1 + HTTPS client with TLS verification.
 - **JSON**: `simdjson` On-Demand parser, zero-allocation `JsonWriter`

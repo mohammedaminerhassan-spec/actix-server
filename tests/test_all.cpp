@@ -664,6 +664,102 @@ static void test_ws_live_and_broadcast() {
         CHECK(rf.as_text() == "echo:Hello");
     }
     server.stop();
+
+    // Server ping keepalive (ws_ping_interval_ms=150): a peer that never
+    // pongs is closed by the server; a ponging peer receives repeated pings.
+    {
+        ServerConfig pcfg;
+        pcfg.host = "127.0.0.1";
+        pcfg.port = 0;
+        pcfg.max_conns = 32;
+        pcfg.ws_ping_interval_ms = 150;
+        HttpServer pserver(pcfg);
+        pserver.on_websocket("/ws", [](ws::Opcode op, std::string_view payload,
+                                       std::string& reply, ws::Opcode& reply_op) {
+            reply_op = op;
+            reply = std::string(payload);
+        });
+        CHECK(pserver.bind());
+        const std::uint16_t pport = pserver.bound_port();
+        CHECK(pport > 0);
+        CHECK(pserver.start_async());
+
+        auto raw_connect = [&]() -> TcpSocket {
+            TcpSocket raw = TcpSocket::connect_tcp("127.0.0.1", pport, 3000, false);
+            if (!raw.valid()) return raw;
+            raw.set_recv_timeout_ms(3000);
+            const std::string hs =
+                "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+            std::size_t sent = 0;
+            if (raw.send_some(reinterpret_cast<const std::uint8_t*>(hs.data()), hs.size(), sent) != IoResult::Ok) return TcpSocket{};
+            std::string resp;
+            std::uint8_t buf[1024];
+            while (resp.find("\r\n\r\n") == std::string::npos) {
+                std::size_t nr = 0;
+                if (raw.recv_some(buf, sizeof(buf), nr) != IoResult::Ok || nr == 0) return TcpSocket{};
+                resp.append(reinterpret_cast<const char*>(buf), nr);
+            }
+            if (resp.rfind("HTTP/1.1 101", 0) != 0) return TcpSocket{};
+            return raw;
+        };
+
+        // (a) Never pong -> saw a Ping, then server closes (EOF).
+        {
+            TcpSocket raw = raw_connect();
+            CHECK(raw.valid());
+            std::string wire;
+            std::uint8_t buf[1024];
+            bool saw_ping = false, closed = false;
+            for (int iter = 0; iter < 300 && !closed; ++iter) {
+                ws::Frame f;
+                std::size_t cons = 0;
+                auto st = ws::decode_frame(reinterpret_cast<std::uint8_t*>(wire.data()), wire.size(), f, cons, false);
+                if (st == ws::DecodeStatus::Complete) {
+                    if (f.opcode == ws::Opcode::Ping) saw_ping = true;
+                    wire.erase(0, cons);
+                    continue;
+                }
+                std::size_t nr = 0;
+                const IoResult rr = raw.recv_some(buf, sizeof(buf), nr);
+                if (rr == IoResult::Eof) { closed = true; break; }
+                if (rr != IoResult::Ok) break;
+                wire.append(reinterpret_cast<const char*>(buf), nr);
+            }
+            CHECK(saw_ping);
+            CHECK(closed);
+        }
+        // (b) Pong every ping -> at least 2 pings, connection stays open.
+        {
+            TcpSocket raw = raw_connect();
+            CHECK(raw.valid());
+            const std::uint8_t mkey[4] = {1, 2, 3, 4};
+            std::string wire;
+            std::uint8_t buf[1024], out[64];
+            int pings = 0;
+            for (int iter = 0; iter < 400 && pings < 2; ++iter) {
+                ws::Frame f;
+                std::size_t cons = 0;
+                auto st = ws::decode_frame(reinterpret_cast<std::uint8_t*>(wire.data()), wire.size(), f, cons, false);
+                if (st == ws::DecodeStatus::Complete) {
+                    if (f.opcode == ws::Opcode::Ping) {
+                        ++pings;
+                        const std::size_t n = ws::encode_frame(out, sizeof(out), ws::Opcode::Pong,
+                                                               f.payload, f.payload_len, true, true, mkey);
+                        std::size_t s2 = 0;
+                        raw.send_some(out, n, s2);
+                    }
+                    wire.erase(0, cons);
+                    continue;
+                }
+                std::size_t nr = 0;
+                if (raw.recv_some(buf, sizeof(buf), nr) != IoResult::Ok) break;
+                wire.append(reinterpret_cast<const char*>(buf), nr);
+            }
+            CHECK(pings >= 2);
+        }
+        pserver.stop();
+    }
 }
 
 int main() {

@@ -50,6 +50,8 @@ bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_vi
     net_init();
     sock_ = TcpSocket::connect_tcp(host, port, timeout_ms_, false);
     if (!sock_.valid()) return false;
+    sock_.set_recv_timeout_ms(timeout_ms_);
+    sock_.set_send_timeout_ms(timeout_ms_);
 
     const std::string client_key = make_random_ws_key();
     const std::string expected_accept = compute_accept_key(client_key);
