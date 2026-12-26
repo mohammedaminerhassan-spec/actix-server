@@ -109,8 +109,10 @@ private:
         Worker*                worker         = nullptr;
         std::string*           pending_tx     = nullptr; // Allocated ONLY on backpressure!
         std::string*           partial_rx     = nullptr; // Allocated ONLY on split frame/req!
+        std::string*           ws_frag        = nullptr; // Allocated ONLY on fragmented WS messages!
         TlsSession*            tls            = nullptr; // Allocated ONLY when TLS is enabled!
         h2::Session*           h2             = nullptr; // Allocated ONLY when ALPN == "h2"!
+        ws::Opcode             ws_frag_opcode = ws::Opcode::Text;
         std::uint64_t          last_active_ms = 0;
         std::uint32_t          tx_offset      = 0;
         ConnState              state          = ConnState::Http;
@@ -122,6 +124,7 @@ private:
             delete tls;
             delete pending_tx;
             delete partial_rx;
+            delete ws_frag;
         }
     };
 
@@ -172,12 +175,12 @@ private:
         // is ~6 integer compares, no Router call / TLS / hash. Only populated
         // for param-less (static) matches, so skipping match() loses no params.
         struct RouteSlot {
-            std::uint64_t       lo      = 0;
-            std::uint64_t       hi      = 0;
-            std::size_t         len     = 0;
-            const RouteHandler* handler = nullptr;
-            HttpMethod          method  = HttpMethod::UNKNOWN;
-            bool                valid   = false;
+            std::uint64_t      lo    = 0;
+            std::uint64_t      hi    = 0;
+            std::size_t        len   = 0;
+            const RouteEntry*  entry = nullptr;
+            HttpMethod         method = HttpMethod::UNKNOWN;
+            bool               valid  = false;
         };
         RouteSlot route_cache[4];
 

@@ -96,6 +96,15 @@ endif()
 
 target_link_libraries(chttp PUBLIC chttp_simdjson chttp_yyjson)
 
+# GCC 14/15 false-positive -Wstringop-overflow in Http1Builder::write_raw's
+# word-copy loop (bounds are proven by the pos_+n>cap_ entry check; the
+# analyzer cannot track pos_ across inlined build_response). The in-header
+# pragma does not survive LTO, so silence it at compile + link (LTO phase).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(chttp PUBLIC -Wno-stringop-overflow)
+    target_link_options(chttp PUBLIC -Wno-stringop-overflow)
+endif()
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(chttp PUBLIC
         -Wall -Wextra -Wpedantic

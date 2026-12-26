@@ -28,18 +28,22 @@ endif()
 # Fully static binary on Linux: no ld.so/libstdc++.so faulted pages at idle
 # (lower Idle RSS), same hot code. Arena-only (library users stay dynamic).
 # Per-function sections + --gc-sections also drop the unused client path
-# (connect_tcp/getaddrinfo) from the static binary: smaller text, and no
-# glibc "getaddrinfo in statically linked applications" linker warning.
+# from the static binary. --no-warn silences glibc's benign static
+# getaddrinfo linker warning (the numeric fast path in socket.cpp means
+# the fallback is never taken for IP literals, which is all the arena uses).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections>)
+    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections -Wl,--no-warn>)
     target_compile_options(chttp PRIVATE $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
     target_compile_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
 endif()
 
-# Profile-guided optimization (GCC only): build with -DCHTTP_PGO=generate, run
-# a short wrk training load (graceful exit flushes .gcda), then rebuild the
+# Profile-guided optimization: build with -DCHTTP_PGO=generate, run a short
+# wrk training load (graceful exit flushes profile data), then rebuild the
 # SAME build dir with -DCHTTP_PGO=use so hot paths get profile-based layout.
+#   GCC:   -fprofile-generate / -fprofile-use */
+#   Clang: -fprofile-instr-generate / -fprofile-instr-use=<merged .profdata>
 set(CHTTP_PGO "" CACHE STRING "PGO stage: generate, use, or empty")
+set(CHTTP_PROFDATA "" CACHE FILEPATH "Merged .profdata path (Clang PGO use stage)")
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
     if(CHTTP_PGO STREQUAL "generate")
         target_compile_options(chttp PRIVATE -fprofile-generate)
@@ -51,5 +55,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
         target_compile_options(chttp PRIVATE -fprofile-use -fprofile-correction -fprofile-partial-training -Wno-missing-profile)
         target_compile_options(bench_chttp PRIVATE -fprofile-use -fprofile-correction -fprofile-partial-training -Wno-missing-profile)
         target_link_options(bench_chttp PRIVATE -fprofile-use -fprofile-correction)
+    endif()
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    if(CHTTP_PGO STREQUAL "generate")
+        target_compile_options(chttp PRIVATE -fprofile-instr-generate)
+        target_compile_options(bench_chttp PRIVATE -fprofile-instr-generate)
+        target_link_options(bench_chttp PRIVATE -fprofile-instr-generate)
+    elseif(CHTTP_PGO STREQUAL "use" AND CHTTP_PROFDATA)
+        target_compile_options(chttp PRIVATE -fprofile-instr-use=${CHTTP_PROFDATA})
+        target_compile_options(bench_chttp PRIVATE -fprofile-instr-use=${CHTTP_PROFDATA})
+        target_link_options(bench_chttp PRIVATE -fprofile-instr-use=${CHTTP_PROFDATA})
     endif()
 endif()

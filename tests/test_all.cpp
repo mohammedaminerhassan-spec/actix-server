@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 
@@ -222,6 +224,35 @@ static void test_router() {
     CHECK(params.size() == 1 && params[0].value == "css/app.css");
     (*h3)(dummy, resp);
     CHECK(hit == 3);
+
+    // Stateless lambda -> raw fast path; capturing lambda -> std::function.
+    r.get("/raw", [](const HttpRequest&, Response& res) { res.text("raw-ok"); });
+    const auto* eraw = r.match_entry(HttpMethod::GET, "/raw", params);
+    CHECK(eraw != nullptr && eraw->raw != nullptr && static_cast<bool>(eraw->fn));
+    const auto* ecap = r.match_entry(HttpMethod::GET, "/ping", params);
+    CHECK(ecap != nullptr && ecap->raw == nullptr && static_cast<bool>(ecap->fn));
+    Response rresp;
+    r.dispatch(eraw, dummy, rresp);
+    CHECK(rresp.body() == "raw-ok");
+
+    // Middleware: header injection + short-circuit without running handler.
+    Router rm;
+    rm.use([](const HttpRequest& req, Response& mresp) {
+        mresp.extra_headers.push_back(Header{"X-Mw", "1"});
+        if (req.path == "/blocked") { mresp.text("Blocked", 401); return false; }
+        return true;
+    });
+    int open_hits = 0;
+    rm.get("/open", [&](const HttpRequest&, Response&) { ++open_hits; });
+    rm.get("/blocked", [&](const HttpRequest&, Response&) { ++open_hits; });
+    Response mresp;
+    rm.dispatch(rm.match_entry(HttpMethod::GET, "/open", params), dummy, mresp);
+    CHECK(open_hits == 1 && mresp.extra_headers.size() == 1);
+    HttpRequest breq;
+    breq.path = "/blocked";
+    Response bresp;
+    rm.dispatch(rm.match_entry(HttpMethod::GET, "/blocked", params), breq, bresp);
+    CHECK(open_hits == 1 && bresp.status_code == 401);
 }
 
 static void test_json() {
@@ -323,6 +354,77 @@ static void test_server_and_client_loopback() {
     server.stop();
 }
 
+static void test_static_files_and_middleware() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path(ec) / "chttp_static_test";
+    CHECK(!ec);
+    fs::remove_all(base, ec);
+    fs::create_directories(base / "static" / "sub", ec);
+    CHECK(!ec);
+    { std::ofstream out(base / "static" / "hello.txt", std::ios::binary); out << "static-ok"; }
+    { std::ofstream out(base / "static" / "sub" / "page.html", std::ios::binary); out << "<h1>hi</h1>"; }
+    { std::ofstream out(base / "secret.txt", std::ios::binary); out << "TOP-SECRET"; }
+
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.max_conns = 64;
+
+    HttpServer server(cfg);
+    server.router().use([](const HttpRequest& req, Response& resp) {
+        resp.extra_headers.push_back(Header{"X-Mw", "1"});
+        if (req.path == "/blocked") { resp.text("Blocked", 401); return false; }
+        return true;
+    });
+    server.router().get("/blocked", [](const HttpRequest&, Response& res) { res.text("handler-ran"); });
+    server.router().serve_static("/static", (base / "static").string());
+    CHECK(server.bind());
+    const std::uint16_t port = server.bound_port();
+    CHECK(port > 0);
+    CHECK(server.start_async());
+
+    HttpClient client(3000);
+    const std::string urlbase = "http://127.0.0.1:" + std::to_string(port);
+
+    auto r1 = client.get(urlbase + "/static/hello.txt");
+    CHECK(r1.ok && r1.status_code == 200 && r1.body == "static-ok");
+    CHECK(r1.raw_headers.find("X-Mw: 1") != std::string::npos);
+
+    auto r2 = client.get(urlbase + "/static/sub/page.html");
+    CHECK(r2.ok && r2.body == "<h1>hi</h1>" && r2.content_type.find("text/html") != std::string::npos);
+
+    // Traversal must not escape the static root.
+    auto r3 = client.get(urlbase + "/static/../secret.txt");
+    CHECK(r3.ok && r3.status_code == 404 && r3.body.find("TOP-SECRET") == std::string::npos);
+
+    // Middleware short-circuit: handler never runs.
+    auto r4 = client.get(urlbase + "/blocked");
+    CHECK(r4.ok && r4.status_code == 401 && r4.body == "Blocked");
+
+    // HEAD via raw socket: Content-Length carries the size, no body bytes.
+    {
+        TcpSocket raw = TcpSocket::connect_tcp("127.0.0.1", port, 3000, false); // blocking
+        CHECK(raw.valid());
+        const std::string hr = "HEAD /static/hello.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        std::size_t sent = 0;
+        CHECK(raw.send_some(reinterpret_cast<const std::uint8_t*>(hr.data()), hr.size(), sent) == IoResult::Ok);
+        std::string wire;
+        std::uint8_t buf[1024];
+        for (;;) {
+            std::size_t nr = 0;
+            if (raw.recv_some(buf, sizeof(buf), nr) != IoResult::Ok) break;
+            wire.append(reinterpret_cast<const char*>(buf), nr);
+        }
+        CHECK(wire.find("Content-Length: 9") != std::string::npos);
+        const auto he = wire.find("\r\n\r\n");
+        CHECK(he != std::string::npos && he + 4 == wire.size());
+    }
+
+    server.stop();
+    fs::remove_all(base, ec);
+}
+
 static void test_h2_session() {
     h2::Session srv(h2::Session::Role::Server);
     h2::Session cli(h2::Session::Role::Client);
@@ -398,12 +500,60 @@ static void test_ws_live_and_broadcast() {
     CHECK(client.recv_message(rop, rmsg));
     CHECK(rop == ws::Opcode::Text && rmsg == "echo:salam");
     client.close();
+
+    // Fragmented message reassembly (RFC 6455 §5.4) via a raw socket client:
+    // masked Text(FIN=0,"Hel") + Continuation(FIN=1,"lo") must reach the
+    // handler as ONE "Hello" message -> reply "echo:Hello".
+    {
+        TcpSocket raw = TcpSocket::connect_tcp("127.0.0.1", port, 3000, false); // blocking
+        CHECK(raw.valid());
+        const std::string hs =
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        std::size_t sent = 0;
+        CHECK(raw.send_some(reinterpret_cast<const std::uint8_t*>(hs.data()), hs.size(), sent) == IoResult::Ok);
+        std::string resp;
+        std::uint8_t rbuf[1024];
+        while (resp.find("\r\n\r\n") == std::string::npos) {
+            std::size_t nr = 0;
+            CHECK(raw.recv_some(rbuf, sizeof(rbuf), nr) == IoResult::Ok);
+            if (nr == 0) break;
+            resp.append(reinterpret_cast<const char*>(rbuf), nr);
+        }
+        CHECK(resp.rfind("HTTP/1.1 101", 0) == 0);
+        const std::uint8_t mask_key[4] = {0x12, 0x34, 0x56, 0x78};
+        std::uint8_t fbuf[64];
+        auto send_frag = [&](ws::Opcode op, bool fin, const char* payload) {
+            const std::size_t n = ws::encode_frame(fbuf, sizeof(fbuf), op, payload, std::strlen(payload), fin, true, mask_key);
+            CHECK(n > 0);
+            std::size_t s2 = 0;
+            CHECK(raw.send_some(fbuf, n, s2) == IoResult::Ok);
+        };
+        send_frag(ws::Opcode::Text, false, "Hel");
+        send_frag(ws::Opcode::Continuation, true, "lo");
+        std::string wire;
+        ws::Frame rf;
+        std::size_t cons = 0;
+        ws::DecodeStatus dst = ws::DecodeStatus::Incomplete;
+        while (dst != ws::DecodeStatus::Complete) {
+            dst = ws::decode_frame(reinterpret_cast<std::uint8_t*>(wire.data()), wire.size(), rf, cons, false);
+            if (dst == ws::DecodeStatus::Complete) break;
+            std::size_t nr = 0;
+            const IoResult rr = raw.recv_some(rbuf, sizeof(rbuf), nr);
+            CHECK(rr == IoResult::Ok);
+            if (rr != IoResult::Ok) break;
+            wire.append(reinterpret_cast<const char*>(rbuf), nr);
+        }
+        CHECK(dst == ws::DecodeStatus::Complete);
+        CHECK(rf.opcode == ws::Opcode::Text);
+        CHECK(rf.as_text() == "echo:Hello");
+    }
     server.stop();
 }
 
 int main() {
     std::printf("Chttp Test Suite\n");
-    std::printf("  SIMD JSON impl : %s\n", json::Parser::active_implementation());
+    std::printf("  SIMD JSON impl : %s\n", json::Parser::active_implementation().c_str());
     std::printf("  TLS (OpenSSL)  : %s\n", TlsContext::is_supported() ? "ENABLED" : "DISABLED");
 
     test_arena_and_pool();
@@ -417,6 +567,7 @@ int main() {
     test_json();
     test_timer_wheel();
     test_server_and_client_loopback();
+    test_static_files_and_middleware();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED!\n");

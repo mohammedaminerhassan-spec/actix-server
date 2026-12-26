@@ -79,48 +79,100 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
     const std::size_t len = buf.size();
     const char* end = data + len;
 
-    // 1. Parse request line in one pass: METHOD SP TARGET SP HTTP/1.x\r\n
-    const char* line_end = find_cr_fast(data, end);
-    if (CHTTP_UNLIKELY(!line_end)) {
-        return len > (kMaxUriLength + 16384) ? ParseResult::Error : ParseResult::Incomplete;
+    // 1. Parse request line: METHOD SP TARGET SP HTTP/1.x\r\n
+    // AVX2 fast path: one 32-byte load yields CR/SP/? masks for the whole
+    // line (the common case). Any doubt falls back to the generic path
+    // below, which reproduces every Error/Incomplete outcome exactly.
+    const char* p = nullptr;
+    bool line_parsed_fast = false;
+#if defined(__AVX2__)
+    if (len >= 32) {
+        const __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data));
+        const int cr_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8('\r')));
+        if (cr_mask != 0) {
+            const std::size_t cr_pos = static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(cr_mask)));
+            const int sp_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(' ')));
+            const unsigned sp_before = static_cast<unsigned>(sp_mask) &
+                                       (cr_pos >= 32 ? 0xFFFFFFFFu : ((1u << cr_pos) - 1u));
+            if (cr_pos + 1 < len && data[cr_pos + 1] == '\n' && std::popcount(sp_before) >= 2) {
+                const std::size_t sp1_pos = static_cast<std::size_t>(std::countr_zero(sp_before));
+                const unsigned sp_rest = sp_before & (sp_before - 1u);
+                const std::size_t sp2_pos = sp1_pos + 1 + static_cast<std::size_t>(std::countr_zero(sp_rest));
+                const std::size_t target_len = sp2_pos - sp1_pos - 1;
+                const std::size_t ver_off = sp2_pos + 1;
+                const std::size_t ver_len = cr_pos - ver_off;
+                const HttpMethod m = parse_method({data, sp1_pos});
+                const bool is11 = ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.1", 8) == 0;
+                const bool is10 = ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.0", 8) == 0;
+                if (m != HttpMethod::UNKNOWN && target_len > 0 && target_len <= kMaxUriLength && (is11 || is10)) {
+                    out.method = m;
+                    out.target = {data + sp1_pos + 1, target_len};
+                    const int q_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8('?')));
+                    const unsigned q_bits = static_cast<unsigned>(q_mask) & sp_before;
+                    if (q_bits != 0) {
+                        const std::size_t q_pos = static_cast<std::size_t>(std::countr_zero(q_bits));
+                        if (q_pos > sp1_pos && q_pos < sp2_pos) {
+                            const std::size_t qrel = q_pos - (sp1_pos + 1);
+                            out.path  = out.target.substr(0, qrel);
+                            out.query = out.target.substr(qrel + 1);
+                        } else {
+                            out.path = out.target;
+                        }
+                    } else {
+                        out.path = out.target;
+                    }
+                    out.minor_version = is11 ? 1 : 0;
+                    out.keep_alive    = is11;
+                    p = data + cr_pos + 2;
+                    line_parsed_fast = true;
+                }
+            }
+        }
     }
-    if (CHTTP_UNLIKELY(line_end + 1 >= end)) return ParseResult::Incomplete;
-    if (CHTTP_UNLIKELY(line_end[1] != '\n')) return ParseResult::Error;
+#endif
+    if (!line_parsed_fast) {
+        const char* line_end = find_cr_fast(data, end);
+        if (CHTTP_UNLIKELY(!line_end)) {
+            return len > (kMaxUriLength + 16384) ? ParseResult::Error : ParseResult::Incomplete;
+        }
+        if (CHTTP_UNLIKELY(line_end + 1 >= end)) return ParseResult::Incomplete;
+        if (CHTTP_UNLIKELY(line_end[1] != '\n')) return ParseResult::Error;
 
-    const char* sp1 = find_char_fast(data, line_end, ' ');
-    if (CHTTP_UNLIKELY(!sp1)) return ParseResult::Error;
+        const char* sp1 = find_char_fast(data, line_end, ' ');
+        if (CHTTP_UNLIKELY(!sp1)) return ParseResult::Error;
 
-    out.method = parse_method({data, static_cast<std::size_t>(sp1 - data)});
-    if (CHTTP_UNLIKELY(out.method == HttpMethod::UNKNOWN)) return ParseResult::Error;
+        out.method = parse_method({data, static_cast<std::size_t>(sp1 - data)});
+        if (CHTTP_UNLIKELY(out.method == HttpMethod::UNKNOWN)) return ParseResult::Error;
 
-    const char* target_start = sp1 + 1;
-    const char* sp2 = find_char_fast(target_start, line_end, ' ');
-    if (CHTTP_UNLIKELY(!sp2)) return ParseResult::Error;
+        const char* target_start = sp1 + 1;
+        const char* sp2 = find_char_fast(target_start, line_end, ' ');
+        if (CHTTP_UNLIKELY(!sp2)) return ParseResult::Error;
 
-    out.target = {target_start, static_cast<std::size_t>(sp2 - target_start)};
-    if (CHTTP_UNLIKELY(out.target.empty() || out.target.size() > kMaxUriLength)) return ParseResult::Error;
+        out.target = {target_start, static_cast<std::size_t>(sp2 - target_start)};
+        if (CHTTP_UNLIKELY(out.target.empty() || out.target.size() > kMaxUriLength)) return ParseResult::Error;
 
-    if (const char* q = find_char_fast(target_start, sp2, '?')) {
-        const std::size_t qpos = static_cast<std::size_t>(q - target_start);
-        out.path = out.target.substr(0, qpos);
-        out.query = out.target.substr(qpos + 1);
-    } else {
-        out.path = out.target;
-    }
+        if (const char* q = find_char_fast(target_start, sp2, '?')) {
+            const std::size_t qpos = static_cast<std::size_t>(q - target_start);
+            out.path = out.target.substr(0, qpos);
+            out.query = out.target.substr(qpos + 1);
+        } else {
+            out.path = out.target;
+        }
 
-    const std::size_t ver_len = static_cast<std::size_t>(line_end - (sp2 + 1));
-    if (CHTTP_LIKELY(ver_len == 8 && std::memcmp(sp2 + 1, "HTTP/1.1", 8) == 0)) {
-        out.minor_version = 1;
-        out.keep_alive = true;
-    } else if (ver_len == 8 && std::memcmp(sp2 + 1, "HTTP/1.0", 8) == 0) {
-        out.minor_version = 0;
-        out.keep_alive = false;
-    } else {
-        return ParseResult::Error;
+        const std::size_t ver_len = static_cast<std::size_t>(line_end - (sp2 + 1));
+        if (CHTTP_LIKELY(ver_len == 8 && std::memcmp(sp2 + 1, "HTTP/1.1", 8) == 0)) {
+            out.minor_version = 1;
+            out.keep_alive = true;
+        } else if (ver_len == 8 && std::memcmp(sp2 + 1, "HTTP/1.0", 8) == 0) {
+            out.minor_version = 0;
+            out.keep_alive = false;
+        } else {
+            return ParseResult::Error;
+        }
+        p = line_end + 2;
     }
 
     // 2. Parse headers line-by-line until empty CRLF line (single pass!)
-    const char* p = line_end + 2;
     std::size_t header_block_len = 0;
     bool has_content_length = false;
     for (;;) {

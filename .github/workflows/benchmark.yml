@@ -21,28 +21,30 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install system dependencies & wrk
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build git curl pkg-config \
+            build-essential cmake ninja-build git curl pkg-config clang llvm \
             libssl-dev zlib1g-dev uuid-dev libjsoncpp-dev \
             libc-ares-dev wrk
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Chttp-web (PGO train + static)
+      - name: Build Chttp-web (clang++ PGO train + static)
         run: |
           set -e
-          cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
+          # clang++ everywhere; fully static glibc binary for low Idle RSS.
+          CXX=clang++ CC=clang cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
             -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=generate
           cmake --build benchmarks/arena/chttp/build --parallel
           # Train on representative load; bench_chttp exits gracefully on
-          # SIGTERM (start_async + stop) so .gcda profile data is flushed.
-          PORT=18123 THREADS=4 ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
+          # SIGTERM (start_async + stop) so the .profraw profile is flushed.
+          LLVM_PROFILE_FILE=/tmp/chttp_train.profraw PORT=18123 THREADS=4 \
+            ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
           pid=$!
           for _ in $(seq 1 50); do
             if curl -sf "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1; then break; fi
@@ -53,19 +55,24 @@ jobs:
           wrk -t2 -c256 -d3s "http://127.0.0.1:18123/json" >/dev/null 2>&1 || true
           kill "$pid" 2>/dev/null || true
           wait "$pid" 2>/dev/null || true
-          # Fall back to a plain optimized build if no profile was produced.
-          PGO=use
-          if ! find benchmarks/arena/chttp/build -name '*.gcda' -print -quit | grep -q .; then
-            echo "No .gcda profile found — building without PGO"
-            PGO=
+          # Merge profile; fall back to a plain optimized build if unavailable.
+          PGO=
+          PROFDATA_ARGS=""
+          PROFTOOL=$(command -v llvm-profdata || ls /usr/bin/llvm-profdata-* 2>/dev/null | sort -V | tail -1)
+          if [ -s /tmp/chttp_train.profraw ] && [ -n "$PROFTOOL" ]; then
+            "$PROFTOOL" merge -o benchmarks/arena/chttp/build/default.profdata /tmp/chttp_train.profraw
+            PGO=use
+            PROFDATA_ARGS="-DCHTTP_PROFDATA=$PWD/benchmarks/arena/chttp/build/default.profdata"
+          else
+            echo "No clang profile produced — building without PGO"
           fi
-          cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=$PGO
+          CXX=clang++ CC=clang cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=$PGO $PROFDATA_ARGS
           cmake --build benchmarks/arena/chttp/build --parallel
 
-      - name: Build Chttp-web tests & verify
+      - name: Build Chttp-web tests & verify (clang++)
         run: |
-          cmake -S . -B build_ci -G Ninja -DCMAKE_BUILD_TYPE=Release
+          CXX=clang++ CC=clang cmake -S . -B build_ci -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build_ci --parallel
           ./build_ci/chttp_tests
 
@@ -121,7 +128,7 @@ jobs:
 
       - name: Upload raw benchmark results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: benchmark-arena-results
           path: benchmarks/arena/results/

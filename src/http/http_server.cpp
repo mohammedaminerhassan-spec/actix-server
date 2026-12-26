@@ -438,14 +438,10 @@ void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexce
                                 }
                                 conn->h2->set_request_handler([this, w](std::uint32_t, const HttpRequest& req, Response& resp) {
                                     RouteParamList params;
-                                    const RouteHandler* handler = router_.match(req.method, req.path, params);
-                                    if (CHTTP_LIKELY(handler != nullptr)) {
-                                        HttpRequest rcopy = req;
-                                        rcopy.params = params;
-                                        (*handler)(rcopy, resp);
-                                    } else {
-                                        resp.text("Not Found", 404);
-                                    }
+                                    const RouteEntry* entry = router_.match_entry(req.method, req.path, params);
+                                    HttpRequest rcopy = req;
+                                    rcopy.params = params;
+                                    router_.dispatch(entry, rcopy, resp);
                                     ++w->total_requests;
                                 });
                                 conn->h2->start();
@@ -631,7 +627,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         // Only param-less matches are cached, so skipping match() is exact.
         w->arena.reset();
         resp.reset();
-        const RouteHandler* handler = nullptr;
+        const RouteEntry* entry = nullptr;
         if (CHTTP_LIKELY(req.path.size() <= 16 && req.path.data() + 16 <= buf_end)) {
             std::uint64_t lo = 0, hi = 0;
             std::memcpy(&lo, req.path.data(), 8);
@@ -639,22 +635,19 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             auto& slot = w->route_cache[(lo ^ (lo >> 32) ^ req.path.size()) & 3];
             if (CHTTP_LIKELY(slot.valid && slot.method == req.method && slot.len == req.path.size() &&
                              slot.lo == lo && slot.hi == hi)) {
-                handler = slot.handler;
+                entry = slot.entry;
             } else {
-                handler = router_.match(req.method, req.path, req.params);
-                if (handler != nullptr && req.params.empty()) {
+                entry = router_.match_entry(req.method, req.path, req.params);
+                if (entry != nullptr && req.params.empty()) {
                     slot.lo = lo; slot.hi = hi; slot.len = req.path.size();
-                    slot.handler = handler; slot.method = req.method; slot.valid = true;
+                    slot.entry = entry; slot.method = req.method; slot.valid = true;
                 }
             }
         } else {
-            handler = router_.match(req.method, req.path, req.params);
+            entry = router_.match_entry(req.method, req.path, req.params);
         }
-        if (CHTTP_LIKELY(handler != nullptr)) {
-            (*handler)(req, resp);
-        } else {
-            resp.text("Not Found", 404);
-        }
+        // Middleware chain + handler (raw pointer fast path) or 404.
+        router_.dispatch(entry, req, resp);
 
         const std::string_view body = resp.body();
         bool built_fast = false;
@@ -663,7 +656,8 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         // Header prefix/suffix (incl. the 1-second-cached Date line) are
         // rebuilt at most once per second; per request it is one prefix
         // memcpy + digit stores + small suffix/body copies into the cork.
-        if (CHTTP_LIKELY(resp.status_code == 200 && resp.extra_headers.empty())) {
+        if (CHTTP_LIKELY(resp.status_code == 200 && resp.extra_headers.empty() &&
+                         !resp.content_length_override.has_value())) {
             const int kind = ct_eq(resp.content_type, "text/plain; charset=utf-8") ? 0
                            : ct_eq(resp.content_type, "application/json")        ? 1 : -1;
             if (kind >= 0) {
@@ -728,7 +722,8 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             Http1Builder builder(w->send_buf.data() + cork_pos, cork_cap - cork_pos);
             auto wire = builder.build_response(
                 resp.status_code, resp.content_type, body,
-                req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size());
+                req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size(),
+                resp.content_length_override);
             cork_pos += wire.size();
         } else {
             if (cork_pos > 0) {
@@ -739,7 +734,8 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             Http1Builder builder(out_ptr, est_size);
             auto wire = builder.build_response(
                 resp.status_code, resp.content_type, body,
-                req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size());
+                req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size(),
+                resp.content_length_override);
             if (!wire.empty()) write_or_queue(conn, wire.data(), wire.size());
         }
 
@@ -804,28 +800,17 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
 
         ++w->ws_messages_in;
 
-        if (frame.opcode == ws::Opcode::Close) {
-            std::uint8_t close_frame[4];
-            std::size_t n = ws::encode_frame(close_frame, sizeof(close_frame), ws::Opcode::Close, nullptr, 0);
-            write_or_queue(conn, close_frame, n);
-            conn->state = ConnState::Closing;
-            break;
-        } else if (frame.opcode == ws::Opcode::Ping) {
-            std::uint8_t pong_buf[132];
-            std::size_t n = ws::encode_frame(pong_buf, sizeof(pong_buf), ws::Opcode::Pong,
-                                             frame.payload, frame.payload_len < 125 ? frame.payload_len : 125);
-            write_or_queue(conn, pong_buf, n);
-        } else if (frame.opcode == ws::Opcode::Text || frame.opcode == ws::Opcode::Binary) {
-            if (cfg_.validate_ws_utf8 && frame.opcode == ws::Opcode::Text) {
-                if (CHTTP_UNLIKELY(!ws::validate_utf8(frame.as_text()))) {
-                    conn->state = ConnState::Closing;
-                    break;
-                }
+        // Deliver one complete (possibly reassembled) data message.
+        auto deliver = [&](ws::Opcode op, std::string_view payload) -> bool {
+            if (cfg_.validate_ws_utf8 && op == ws::Opcode::Text &&
+                CHTTP_UNLIKELY(!ws::validate_utf8(payload))) {
+                conn->state = ConnState::Closing;
+                return false;
             }
             if (ws_handler_) {
                 std::string reply;
-                ws::Opcode reply_op = frame.opcode;
-                ws_handler_(frame.opcode, frame.as_text(), reply, reply_op);
+                ws::Opcode reply_op = op;
+                ws_handler_(op, payload, reply, reply_op);
                 if (!reply.empty()) {
                     const std::size_t need = reply.size() + 16;
                     std::uint8_t* dst = (need <= w->send_buf.size())
@@ -838,6 +823,56 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
                         ++w->ws_messages_out;
                     }
                 }
+            }
+            return true;
+        };
+
+        if (frame.opcode == ws::Opcode::Close) {
+            std::uint8_t close_frame[4];
+            std::size_t n = ws::encode_frame(close_frame, sizeof(close_frame), ws::Opcode::Close, nullptr, 0);
+            write_or_queue(conn, close_frame, n);
+            conn->state = ConnState::Closing;
+            break;
+        } else if (frame.opcode == ws::Opcode::Ping) {
+            std::uint8_t pong_buf[132];
+            std::size_t n = ws::encode_frame(pong_buf, sizeof(pong_buf), ws::Opcode::Pong,
+                                             frame.payload, frame.payload_len < 125 ? frame.payload_len : 125);
+            write_or_queue(conn, pong_buf, n);
+        } else if (frame.opcode == ws::Opcode::Continuation) {
+            // RFC 6455 §5.4: continuation frames are only valid inside a
+            // fragmented message started by a Text/Binary frame with FIN=0.
+            if (CHTTP_UNLIKELY(conn->ws_frag == nullptr ||
+                               conn->ws_frag->size() + frame.payload_len > cfg_.max_body_size)) {
+                conn->state = ConnState::Closing;
+                break;
+            }
+            conn->ws_frag->append(reinterpret_cast<const char*>(frame.payload), frame.payload_len);
+            if (frame.fin) {
+                const ws::Opcode msg_op = conn->ws_frag_opcode;
+                std::string complete = std::move(*conn->ws_frag);
+                delete conn->ws_frag;
+                conn->ws_frag = nullptr;
+                if (CHTTP_UNLIKELY(!deliver(msg_op, complete))) break;
+            }
+        } else if (frame.opcode == ws::Opcode::Text || frame.opcode == ws::Opcode::Binary) {
+            if (CHTTP_UNLIKELY(conn->ws_frag != nullptr)) {
+                // New data frame while a fragmented message is incomplete.
+                conn->state = ConnState::Closing;
+                break;
+            }
+            if (!frame.fin) {
+                if (CHTTP_UNLIKELY(frame.payload_len > cfg_.max_body_size)) {
+                    conn->state = ConnState::Closing;
+                    break;
+                }
+                conn->ws_frag = new (std::nothrow) std::string(frame.as_text());
+                if (CHTTP_UNLIKELY(conn->ws_frag == nullptr)) {
+                    conn->state = ConnState::Closing;
+                    break;
+                }
+                conn->ws_frag_opcode = frame.opcode;
+            } else if (CHTTP_UNLIKELY(!deliver(frame.opcode, frame.as_text()))) {
+                break;
             }
         }
         offset += consumed;

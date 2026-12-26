@@ -139,6 +139,12 @@ bool WsClient::send_ping(std::string_view payload) noexcept {
 bool WsClient::recv_message(Opcode& out_opcode, std::string& out_payload) noexcept {
     if (!open_) return false;
     std::uint8_t tmp[8192];
+    // Fragmented-message reassembly state (RFC 6455 §5.4): this call loops
+    // until one complete message is assembled, so locals suffice.
+    std::string frag;
+    Opcode frag_opcode = Opcode::Text;
+    bool in_frag = false;
+    constexpr std::size_t kMaxMessageSize = 16 * 1024 * 1024;
 
     for (;;) {
         if (recv_off_ < recv_buf_.size()) {
@@ -167,6 +173,31 @@ bool WsClient::recv_message(Opcode& out_opcode, std::string& out_payload) noexce
                     continue;
                 }
                 if (f.opcode == Opcode::Pong) {
+                    continue;
+                }
+                if (f.opcode == Opcode::Continuation) {
+                    if (!in_frag || frag.size() + f.payload_len > kMaxMessageSize) {
+                        close();
+                        return false;
+                    }
+                    frag.append(reinterpret_cast<const char*>(f.payload), f.payload_len);
+                    if (!f.fin) continue;
+                    out_opcode = frag_opcode;
+                    out_payload = std::move(frag);
+                    return true;
+                }
+                if (in_frag) { // new data frame inside a fragmented message
+                    close();
+                    return false;
+                }
+                if (!f.fin) {
+                    if (f.payload_len > kMaxMessageSize) {
+                        close();
+                        return false;
+                    }
+                    in_frag = true;
+                    frag_opcode = f.opcode;
+                    frag.assign(reinterpret_cast<const char*>(f.payload), f.payload_len);
                     continue;
                 }
                 out_opcode = f.opcode;

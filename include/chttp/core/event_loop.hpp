@@ -63,7 +63,7 @@ private:
     std::size_t          max_fds_;
     TimerWheel           timers_;
     std::vector<FdEntry> entries_;
-    bool                 had_events_ = false; // arms the Linux spin-before-block window
+    [[maybe_unused]] bool had_events_ = false; // arms the Linux spin-before-block window
 
 #if defined(CHTTP_PLATFORM_LINUX)
     int              epoll_fd_ = -1;

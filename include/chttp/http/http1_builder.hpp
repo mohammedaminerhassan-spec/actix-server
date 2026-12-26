@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string_view>
 
 namespace chttp {
@@ -101,7 +102,8 @@ public:
                                                        std::string_view body,
                                                        bool keep_alive = true,
                                                        const Header* extra = nullptr,
-                                                       std::size_t extra_count = 0) noexcept {
+                                                       std::size_t extra_count = 0,
+                                                       std::optional<std::size_t> content_length_override = std::nullopt) noexcept {
         reset();
         overflow_ = false;
 
@@ -127,7 +129,7 @@ public:
         } else {
             write_raw("Content-Length: ", 16);
         }
-        write_uint(body.size());
+        write_uint(content_length_override.value_or(body.size()));
 
         if (CHTTP_LIKELY(keep_alive && extra_count == 0)) {
             write_raw("\r\n\r\n", 4);

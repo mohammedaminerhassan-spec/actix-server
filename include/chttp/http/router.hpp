@@ -8,8 +8,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -21,6 +23,10 @@ struct Response {
     std::string_view body_view{};
     std::string      body_owned{};
     HeaderList       extra_headers;
+    // Explicit Content-Length instead of body.size() (e.g. HEAD responses
+    // from serve_static: header carries the file size, body stays empty).
+    // HTTP/1.1 only; HTTP/2 framing derives length from the body itself.
+    std::optional<std::size_t> content_length_override;
 
     CHTTP_FORCE_INLINE void reset() noexcept {
         status_code = 200;
@@ -28,6 +34,7 @@ struct Response {
         body_view = {};
         body_owned.clear();
         extra_headers.clear();
+        content_length_override.reset();
     }
 
     CHTTP_FORCE_INLINE void text(std::string_view s, int code = 200) noexcept {
@@ -35,6 +42,7 @@ struct Response {
         content_type = "text/plain; charset=utf-8";
         body_view = s;
         body_owned.clear();
+        content_length_override.reset();
     }
 
     CHTTP_FORCE_INLINE void json(std::string_view s, int code = 200) noexcept {
@@ -42,6 +50,7 @@ struct Response {
         content_type = "application/json";
         body_view = s;
         body_owned.clear();
+        content_length_override.reset();
     }
 
     CHTTP_FORCE_INLINE void json_owned(std::string s, int code = 200) noexcept {
@@ -49,6 +58,7 @@ struct Response {
         content_type = "application/json";
         body_owned = std::move(s);
         body_view = body_owned;
+        content_length_override.reset();
     }
 
     CHTTP_FORCE_INLINE void html(std::string_view s, int code = 200) noexcept {
@@ -56,6 +66,7 @@ struct Response {
         content_type = "text/html; charset=utf-8";
         body_view = s;
         body_owned.clear();
+        content_length_override.reset();
     }
 
     [[nodiscard]] CHTTP_FORCE_INLINE std::string_view body() const noexcept {
@@ -64,6 +75,21 @@ struct Response {
 };
 
 using RouteHandler = std::function<void(const HttpRequest&, Response&)>;
+
+// Stateless callables (captureless lambdas, free functions) also convert to a
+// plain function pointer: dispatching through it skips std::function's
+// type-erased invoker (one indirect call instead of two) on the hot path.
+using RawRouteHandler = void (*)(const HttpRequest&, Response&);
+
+struct RouteEntry {
+    RouteHandler    fn;              // always populated (compat + capturing handlers)
+    RawRouteHandler raw = nullptr;   // non-null when the handler is stateless
+};
+
+// Pre-dispatch middleware: return false to short-circuit (handler skipped,
+// whatever response the middleware set is sent). Runs in registration order
+// before the handler, including for 404s. Register before serving.
+using Middleware = std::function<bool(const HttpRequest&, Response&)>;
 
 // ============================================================================
 // Ultra-Fast Hybrid Router (O(1) Static Fast-Path + Segment Trie)
@@ -79,13 +105,69 @@ public:
 
     void add(HttpMethod method, std::string_view pattern, RouteHandler handler);
 
+    // Stateless handlers (captureless lambdas / function pointers) register
+    // through this overload and dispatch via the raw function pointer.
+    template <typename F>
+    auto add(HttpMethod method, std::string_view pattern, F&& handler)
+        -> std::enable_if_t<std::is_convertible_v<std::decay_t<F>, RawRouteHandler>> {
+        std::decay_t<F> decayed = std::forward<F>(handler);
+        RouteEntry entry;
+        entry.raw = decayed;
+        entry.fn = std::move(decayed);
+        add_impl(method, pattern, std::move(entry));
+    }
+
     CHTTP_FORCE_INLINE void get(std::string_view pattern, RouteHandler h)    { add(HttpMethod::GET, pattern, std::move(h)); }
     CHTTP_FORCE_INLINE void post(std::string_view pattern, RouteHandler h)   { add(HttpMethod::POST, pattern, std::move(h)); }
     CHTTP_FORCE_INLINE void put(std::string_view pattern, RouteHandler h)    { add(HttpMethod::PUT, pattern, std::move(h)); }
     CHTTP_FORCE_INLINE void del(std::string_view pattern, RouteHandler h)    { add(HttpMethod::DELETE_, pattern, std::move(h)); }
     CHTTP_FORCE_INLINE void patch(std::string_view pattern, RouteHandler h)  { add(HttpMethod::PATCH, pattern, std::move(h)); }
 
+    template <typename F>
+    auto get(std::string_view pattern, F&& h)
+        -> std::enable_if_t<std::is_convertible_v<std::decay_t<F>, RawRouteHandler>> {
+        add(HttpMethod::GET, pattern, std::forward<F>(h));
+    }
+    template <typename F>
+    auto post(std::string_view pattern, F&& h)
+        -> std::enable_if_t<std::is_convertible_v<std::decay_t<F>, RawRouteHandler>> {
+        add(HttpMethod::POST, pattern, std::forward<F>(h));
+    }
+    template <typename F>
+    auto put(std::string_view pattern, F&& h)
+        -> std::enable_if_t<std::is_convertible_v<std::decay_t<F>, RawRouteHandler>> {
+        add(HttpMethod::PUT, pattern, std::forward<F>(h));
+    }
+    template <typename F>
+    auto del(std::string_view pattern, F&& h)
+        -> std::enable_if_t<std::is_convertible_v<std::decay_t<F>, RawRouteHandler>> {
+        add(HttpMethod::DELETE_, pattern, std::forward<F>(h));
+    }
+    template <typename F>
+    auto patch(std::string_view pattern, F&& h)
+        -> std::enable_if_t<std::is_convertible_v<std::decay_t<F>, RawRouteHandler>> {
+        add(HttpMethod::PATCH, pattern, std::forward<F>(h));
+    }
+
+    // Serve regular files below root_dir at url_prefix (GET + HEAD), with
+    // MIME-by-extension, path-traversal/symlink escape protection, and a
+    // per-file size cap. Files are read fully into memory (cap enforced):
+    // intended for assets, not large downloads. Directory requests -> 404.
+    void serve_static(std::string_view url_prefix, std::string_view root_dir,
+                      std::size_t max_file_size = 16 * 1024 * 1024);
+
+    // Append a pre-dispatch middleware (see Middleware above).
+    void use(Middleware mw) { middlewares_.push_back(std::move(mw)); }
+    [[nodiscard]] std::size_t middleware_count() const noexcept { return middlewares_.size(); }
+
+    // Run middleware chain, then the handler (or 404 when entry is null).
+    void dispatch(const RouteEntry* entry, const HttpRequest& req, Response& resp) const noexcept;
+
     // Match route with zero heap allocation. Returns nullptr if not found.
+    [[nodiscard]] const RouteEntry* match_entry(HttpMethod method, std::string_view path,
+                                                RouteParamList& out_params) const noexcept;
+
+    // Compat wrapper: the std::function view of match_entry (nullptr if none).
     [[nodiscard]] const RouteHandler* match(HttpMethod method, std::string_view path,
                                             RouteParamList& out_params) const noexcept;
 
@@ -97,7 +179,7 @@ private:
         bool        is_param    = false;
         bool        is_wildcard = false;
         bool        has_handler = false;
-        RouteHandler handler;
+        RouteEntry  entry;
         std::vector<TrieNode> children;
     };
 
@@ -119,15 +201,18 @@ private:
     };
 
     struct MethodTable {
-        std::unordered_map<std::string, RouteHandler, StringViewHash, StringViewEq> static_routes;
+        std::unordered_map<std::string, RouteEntry, StringViewHash, StringViewEq> static_routes;
         TrieNode root;
     };
 
-    std::uint64_t id_ = 0;
-    MethodTable   tables_[kMethodCount];
+    std::uint64_t              id_ = 0;
+    MethodTable                tables_[kMethodCount];
+    std::vector<Middleware>    middlewares_;
+
+    void add_impl(HttpMethod method, std::string_view pattern, RouteEntry entry);
 
     static bool match_node(const TrieNode& node, std::string_view remaining,
-                           RouteParamList& params, const RouteHandler*& out) noexcept;
+                           RouteParamList& params, const RouteEntry*& out) noexcept;
 };
 
 } // namespace chttp

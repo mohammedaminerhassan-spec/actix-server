@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <string_view>
 
 namespace chttp::json {
@@ -48,8 +49,11 @@ public:
         return instance;
     }
 
-    [[nodiscard]] static const char* active_implementation() noexcept {
-        return simdjson::get_active_implementation()->name().c_str();
+    // Owning return: simdjson's name() returns a temporary std::string, so a
+    // const char* into it would dangle (clang -Wreturn-stack-address caught
+    // this). Callers use .c_str() on the returned temporary.
+    [[nodiscard]] static std::string active_implementation() {
+        return simdjson::get_active_implementation()->name();
     }
 
 private:

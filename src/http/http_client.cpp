@@ -229,6 +229,10 @@ ClientResponse HttpClient::request(HttpMethod method,
             resp.ok = true;
             resp.status_code = view.status_code;
             resp.content_type = std::string(view.get_header("Content-Type"));
+            // Raw header block (status line + headers, through the blank line).
+            if (const std::size_t he = recv_buf_.find("\r\n\r\n"); he != std::string::npos) {
+                resp.raw_headers = recv_buf_.substr(0, he + 4);
+            }
             if (view.chunked) {
                 std::string decoded(view.body.size(), '\0');
                 std::size_t dlen = 0, dcons = 0;

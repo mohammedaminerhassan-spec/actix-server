@@ -24,7 +24,7 @@ static void bench(const char* name, std::size_t iters, Fn&& fn) {
 
 int main() {
     std::printf("=== Chttp Microbenchmarks ===\n");
-    std::printf("  simdjson impl : %s\n", json::Parser::active_implementation());
+    std::printf("  simdjson impl : %s\n", json::Parser::active_implementation().c_str());
     std::printf("  TLS support   : %s\n\n", TlsContext::is_supported() ? "OpenSSL" : "OFF");
 
     volatile std::size_t sink = 0;
