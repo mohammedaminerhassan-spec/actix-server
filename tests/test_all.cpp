@@ -591,11 +591,12 @@ static void test_ws_live_and_broadcast() {
     CHECK(d.size() == DateCache::kHeaderLen);
     CHECK(d.starts_with("Date: "));
 
-    // Live WsClient <-> HttpServer loopback
+    // Live WsClient <-> HttpServer loopback (io_uring on where available)
     ServerConfig cfg;
     cfg.host = "127.0.0.1";
     cfg.port = 0;
     cfg.max_conns = 32;
+    cfg.use_io_uring = true;
 
     HttpServer server(cfg);
     server.on_websocket("/ws", [](ws::Opcode op, std::string_view payload,
@@ -673,6 +674,7 @@ static void test_ws_live_and_broadcast() {
         pcfg.port = 0;
         pcfg.max_conns = 32;
         pcfg.ws_ping_interval_ms = 150;
+        pcfg.use_io_uring = true; // also cover ping-timeout close under io_uring
         HttpServer pserver(pcfg);
         pserver.on_websocket("/ws", [](ws::Opcode op, std::string_view payload,
                                        std::string& reply, ws::Opcode& reply_op) {

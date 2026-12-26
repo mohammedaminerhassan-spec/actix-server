@@ -214,6 +214,7 @@ int main() {
         cfg.port = 0;
         cfg.threads = 2;
         cfg.max_conns = 256;
+        cfg.use_io_uring = true; // WS echo measured best with io_uring recv batching
         HttpServer server(cfg);
         server.on_websocket("/ws", [](ws::Opcode op, std::string_view payload, std::string& reply, ws::Opcode& reply_op) {
             reply_op = op;

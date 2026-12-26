@@ -90,11 +90,11 @@ concurrently by worker threads afterwards.
   with lazy slot hand-out (untouched capacity costs 0 RSS), `FixedVector` /
   `SmallVector`, power-of-2 `RingBuffer`, wait-free `SpscQueue`, O(1) hashed
   `TimerWheel`, 1-second `DateCache`.
-- **Event Loop**: Linux `io_uring` backend (batched receives across
-  connections, provided-slice slab buffers; auto-fallback to `epoll`
-  edge-triggered + O(1) `fd_to_idx_` dispatch, spin-before-block after busy
-  polls) and Windows `WSAPoll`, with per-worker `SO_REUSEPORT` sockets and
-  opt-in CPU pinning. Disable with `ServerConfig::use_io_uring = false`.
+- **Event Loop**: Linux `epoll` (edge-triggered + O(1) `fd_to_idx_` dispatch,
+  spin-before-block after busy polls) as default, with an opt-in `io_uring`
+  backend (`ServerConfig::use_io_uring`, batched receives across connections,
+  auto-fallback to epoll) that measured faster for many-connection WebSocket
+  echo; Windows `WSAPoll`. Per-worker `SO_REUSEPORT` sockets, opt-in pinning.
 - **Routing**: O(1) hash map for static routes (per-worker word-key cache on the
   hot path) + segment trie for `:param` / `*wildcard` routes. Captureless
   handlers dispatch through a raw function pointer (no `std::function` erasure);
