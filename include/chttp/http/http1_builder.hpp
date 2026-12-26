@@ -27,6 +27,14 @@ public:
     [[nodiscard]] CHTTP_FORCE_INLINE std::size_t size() const noexcept { return pos_; }
     [[nodiscard]] CHTTP_FORCE_INLINE std::string_view view() const noexcept { return {dst_, pos_}; }
 
+    // GCC >=14 -Wstringop-overflow false positive at the word-copy store
+    // below: the entry check `pos_ + n > cap_` proves dst[0..n) in-bounds,
+    // but the analyzer cannot track pos_ across the inlined build_response
+    // overflow-flag flow (reports offsets into err_buf in http_server.cpp).
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
     CHTTP_FORCE_INLINE void write_raw(const char* s, std::size_t n) noexcept {
         if (CHTTP_UNLIKELY(pos_ + n > cap_)) {
             overflow_ = true;
@@ -48,6 +56,9 @@ public:
         }
         pos_ += n;
     }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
     CHTTP_FORCE_INLINE void write_raw(std::string_view sv) noexcept {
         write_raw(sv.data(), sv.size());
