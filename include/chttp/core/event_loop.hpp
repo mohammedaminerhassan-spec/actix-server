@@ -60,7 +60,7 @@ private:
     };
 
     std::atomic<bool>    running_{false};
-    std::size_t          max_fds_;
+    [[maybe_unused]] std::size_t max_fds_; // used by the Windows WSAPoll path only
     TimerWheel           timers_;
     std::vector<FdEntry> entries_;
     [[maybe_unused]] bool had_events_ = false; // arms the Linux spin-before-block window

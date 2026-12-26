@@ -128,7 +128,7 @@ jobs:
 
       - name: Upload raw benchmark results
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: benchmark-arena-results
           path: benchmarks/arena/results/

@@ -89,11 +89,13 @@ public:
 
 private:
     void* ssl_            = nullptr; // SSL*
-    void* rbio_           = nullptr; // BIO* (network -> SSL)
-    void* wbio_           = nullptr; // BIO* (SSL -> network)
+    // Unused in TLS-disabled builds (stub impl) — silence clang's
+    // -Wunused-private-field there; used normally when TLS is on.
+    [[maybe_unused]] void* rbio_           = nullptr; // BIO* (network -> SSL)
+    [[maybe_unused]] void* wbio_           = nullptr; // BIO* (SSL -> network)
     bool  handshake_done_ = false;
-    char  alpn_buf_[16]{};
-    std::size_t alpn_len_ = 0;
+    [[maybe_unused]] char  alpn_buf_[16]{};
+    [[maybe_unused]] std::size_t alpn_len_ = 0;
 };
 
 } // namespace chttp

@@ -28,11 +28,11 @@ endif()
 # Fully static binary on Linux: no ld.so/libstdc++.so faulted pages at idle
 # (lower Idle RSS), same hot code. Arena-only (library users stay dynamic).
 # Per-function sections + --gc-sections also drop the unused client path
-# from the static binary. --no-warn silences glibc's benign static
-# getaddrinfo linker warning (the numeric fast path in socket.cpp means
-# the fallback is never taken for IP literals, which is all the arena uses).
+# from the static binary. -w silences glibc's benign static getaddrinfo
+# linker warning (bfd ld has no --no-warn long form; the numeric fast path
+# in socket.cpp means the fallback is never taken for IP literals).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections -Wl,--no-warn>)
+    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections -Wl,-w>)
     target_compile_options(chttp PRIVATE $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
     target_compile_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
 endif()
