@@ -122,7 +122,12 @@ else()
     target_link_libraries(chttp PUBLIC Threads::Threads)
     # Optional io_uring backend (Linux): batched recv across connections.
     # Missing liburing (or kernel without io_uring) falls back to epoll.
+    # Prefer the static archive: consumers may link fully static binaries
+    # (the arena bench does), where a shared liburing.so cannot be used.
+    set(_chttp_uring_suffixes ${CMAKE_FIND_LIBRARY_SUFFIXES})
+    set(CMAKE_FIND_LIBRARY_SUFFIXES ".a;.so")
     find_library(CHTTP_URING_LIBRARY NAMES uring)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES ${_chttp_uring_suffixes})
     if(CHTTP_URING_LIBRARY)
         message(STATUS "Chttp: liburing found (${CHTTP_URING_LIBRARY}) — io_uring backend enabled")
         target_link_libraries(chttp PUBLIC ${CHTTP_URING_LIBRARY})
