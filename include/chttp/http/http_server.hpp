@@ -48,6 +48,7 @@ struct ServerConfig {
     bool          send_date_header = true;           // RFC 9110 Date header; disable for minimal wire (37 B/resp)
     int           epoll_spin_iters = 32;             // Spin-before-block budget on Linux epoll (0 = block immediately); 32 measured #1 plaintext in arena
     bool          use_io_uring     = false;          // Linux/liburing: batched-recv io_uring backend (opt-in; epoll default)
+    int           busy_poll_us     = 50;             // Linux SO_BUSY_POLL budget per accepted conn (0 = off; epoll path only)
 };
 
 struct ServerStats {

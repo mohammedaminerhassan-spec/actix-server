@@ -71,6 +71,8 @@ public:
     // SO_RCVTIMEO/SO_SNDTIMEO (0 = infinite). Blocking sockets only.
     bool set_recv_timeout_ms(std::uint32_t ms) noexcept;
     bool set_send_timeout_ms(std::uint32_t ms) noexcept;
+    // SO_BUSY_POLL budget in microseconds (Linux; no-op elsewhere / on EPERM).
+    bool set_busy_poll(int usec) noexcept;
 
     // Server bind + listen
     static TcpSocket listen_tcp(std::string_view host, std::uint16_t port, int backlog = 4096,

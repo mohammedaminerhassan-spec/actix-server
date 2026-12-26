@@ -356,6 +356,7 @@ HttpServer::Connection* HttpServer::setup_accepted(Worker* w, TcpSocket client, 
     add_relaxed(w->active_conns, 1);
     conn->sock   = std::move(client);
     conn->worker = w;
+    if (cfg_.busy_poll_us > 0) conn->sock.set_busy_poll(cfg_.busy_poll_us); // best-effort (EPERM ignored)
     if (tls_enabled_) {
         conn->tls = new (std::nothrow) TlsSession(tls_ctx_);
         if (!conn->tls || !conn->tls->valid()) {
@@ -907,19 +908,33 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
 
         // HEAD: Content-Length announces the would-be body size, no body sent.
         const bool head_request = req.method == HttpMethod::HEAD;
-        // Materialize direct body_writer into arena only on fallback paths (HEAD / non-200 / extra headers).
+        // Materialize a direct body_writer into owned storage with a growing
+        // heap buffer. Writer must be pure/idempotent (it may be re-called).
+        // Used on fallback paths (HEAD / non-200 / extra headers / cork overflow).
+        auto materialize_writer = [&]() noexcept {
+            constexpr std::size_t kMaxWriterBody = 64u << 20;
+            std::size_t cap2 = 8192;
+            for (;;) {
+                resp.body_owned.resize(cap2);
+                std::size_t wlen = 0;
+                resp.body_writer(resp.body_writer_ctx, resp.body_owned.data(), cap2, wlen);
+                if (wlen <= cap2) { resp.body_owned.resize(wlen); break; }
+                if (cap2 >= kMaxWriterBody) { resp.body_owned.clear(); break; }
+                std::size_t next = cap2 * 2;
+                if (wlen > next && wlen <= kMaxWriterBody) next = wlen;
+                cap2 = next;
+            }
+            resp.body_view = resp.body_owned;
+            resp.body_writer = nullptr;
+            resp.body_writer_ctx = nullptr;
+        };
         if (CHTTP_UNLIKELY(resp.body_writer != nullptr &&
                            (head_request || resp.status_code != 200 || !resp.extra_headers.empty() ||
                             resp.content_length_override.has_value()))) {
-            const std::size_t wcap = w->arena.remaining() > 0 ? w->arena.remaining() : 4096;
-            char* wbuf = w->arena.alloc_chars(wcap);
-            std::size_t wlen = 0;
-            resp.body_writer(resp.body_writer_ctx, wbuf, wcap, wlen);
-            if (wbuf && wlen <= wcap) resp.body_view = {wbuf, wlen};
-            resp.body_writer = nullptr;
+            materialize_writer();
         }
-        const std::string_view full_body = resp.body();
-        const std::string_view body = head_request ? std::string_view{} : full_body;
+        std::string_view full_body = resp.body();
+        std::string_view body = head_request ? std::string_view{} : full_body;
         const std::optional<std::size_t> cl_override =
             resp.content_length_override.has_value()
                 ? resp.content_length_override
@@ -1009,9 +1024,11 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                         }
                     }
                     if (!built_fast) {
-                        resp.body_view = {};
-                        resp.status_code = 500;
-                        resp.body_writer = nullptr;
+                        // Direct write did not fit the cork: materialize owned
+                        // and let the generic builder path below send it.
+                        materialize_writer();
+                        full_body = resp.body();
+                        body = head_request ? std::string_view{} : full_body;
                     }
                 } else {
                     const std::size_t blen = body.size();

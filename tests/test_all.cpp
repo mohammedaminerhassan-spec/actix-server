@@ -386,6 +386,19 @@ static void test_http_client_features() {
         if (req.get_header("X-Test") == "v1") res.text("hdr-ok");
         else res.text("hdr-missing", 400);
     });
+    server.router().get("/bigjson", [](const HttpRequest&, Response& res) {
+        // 100 KB body via json_write: exceeds the cork buffer, must fall back
+        // to materialized owned storage + generic builder (never 500/empty).
+        res.json_write([](void*, char* dst, std::size_t cap, std::size_t& out_len) noexcept {
+            static const std::string big(100000, 'a');
+            json::JsonWriter w(dst, cap);
+            w.begin_object();
+            w.key_raw("data");
+            w.val_string_raw(big);
+            w.end_object();
+            out_len = w.overflow() ? cap + 1 : w.size();
+        });
+    });
     CHECK(server.bind());
     const std::uint16_t port = server.bound_port();
     CHECK(port > 0);
@@ -414,6 +427,14 @@ static void test_http_client_features() {
         CHECK(r.ok && r.status_code == 200 && r.body == "hdr-ok");
         auto r2 = client.get(urlbase + "/hdr");
         CHECK(r2.ok && r2.status_code == 400);
+    }
+    // json_write overflow: 100 KB body must materialize and arrive intact.
+    {
+        HttpClient client(5000);
+        auto r = client.get(urlbase + "/bigjson");
+        CHECK(r.ok && r.status_code == 200 && r.body.size() == 100011u);
+        CHECK(r.body.starts_with("{\"data\":\"aaaaaaaa"));
+        CHECK(r.body.ends_with("aa\"}"));
     }
     // HEAD: empty body, Content-Length carried, and the pooled connection
     // stays in sync for the next request (no desync from suppressed body).

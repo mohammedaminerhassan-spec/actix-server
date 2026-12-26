@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+  #define _GNU_SOURCE 1
+#endif
 #include "chttp/core/socket.hpp"
 
 #include <chrono>
@@ -148,6 +151,17 @@ bool TcpSocket::set_send_timeout_ms(std::uint32_t ms) noexcept {
     tv.tv_sec = static_cast<time_t>(ms / 1000);
     tv.tv_usec = static_cast<suseconds_t>(ms % 1000) * 1000;
     return ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+#endif
+}
+
+bool TcpSocket::set_busy_poll(int usec) noexcept {
+    if (!valid()) return false;
+#if defined(CHTTP_PLATFORM_WINDOWS)
+    (void)usec;
+    return false;
+#else
+    int v = usec;
+    return ::setsockopt(fd_, SOL_SOCKET, SO_BUSY_POLL, &v, sizeof(v)) == 0;
 #endif
 }
 

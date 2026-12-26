@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+  #define _GNU_SOURCE 1
+#endif
 #include "chttp/core/event_loop.hpp"
 
 #include <algorithm>
@@ -49,7 +52,7 @@ bool EventLoop::add(chttp_socket_t fd, std::uint32_t events, EventCallback cb, v
     ev.data.u64 = static_cast<std::uint64_t>(fd);
     ev.events = ((events & kEvRead) ? static_cast<std::uint32_t>(EPOLLIN) : 0u) |
                 ((events & kEvWrite) ? static_cast<std::uint32_t>(EPOLLOUT) : 0u) |
-                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET);
+                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET | EPOLLBUSYWAIT);
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) != 0) {
         return false;
     }
@@ -76,7 +79,7 @@ bool EventLoop::modify(chttp_socket_t fd, std::uint32_t events) noexcept {
     ev.data.u64 = static_cast<std::uint64_t>(fd);
     ev.events = ((events & kEvRead) ? static_cast<std::uint32_t>(EPOLLIN) : 0u) |
                 ((events & kEvWrite) ? static_cast<std::uint32_t>(EPOLLOUT) : 0u) |
-                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET);
+                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET | EPOLLBUSYWAIT);
     return ::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &ev) == 0;
 #else
     for (auto& e : entries_) {
