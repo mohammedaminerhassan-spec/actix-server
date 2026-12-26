@@ -14,6 +14,9 @@
   #include <sched.h>
   #include <sys/epoll.h>
   #include <unistd.h>
+  #ifndef EPOLLBUSYWAIT
+    #define EPOLLBUSYWAIT 0x00400000u // linux/eventpoll.h (some glibc headers omit it)
+  #endif
 #endif
 
 namespace chttp {
