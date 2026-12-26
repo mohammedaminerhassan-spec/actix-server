@@ -13,8 +13,7 @@ mkdir -p "${SCRIPT_DIR}/results"
 
 # List of frameworks: "Display Name|binary_path|extra_env"
 FRAMEWORKS=(
-  "Chttp-web (C++20, epoll)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
-  "Chttp-web (C++20, io_uring)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=1"
+  "Chttp-web (C++20)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
   "Actix-web (Rust)|${SCRIPT_DIR}/actix/target/release/bench_actix|"
   "ntex (Rust)|${SCRIPT_DIR}/ntex/target/release/bench_ntex|"
   "Proa/Axum (Rust)|${SCRIPT_DIR}/proa/target/release/bench_proa|"
